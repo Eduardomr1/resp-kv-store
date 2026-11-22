@@ -19,6 +19,7 @@ import { BloomFilter } from './bloom.ts';
 import { CountMinSketch, type CMSInfo } from './cms.ts';
 import { CuckooFilter, type CuckooInfo } from './cuckoo.ts';
 import { TopK, type TopKInfo, type TopKListEntry } from './topk.ts';
+import { TDigest, type TDigestInfo } from './tdigest.ts';
 import { RDBEncoder, RDBDecoder } from './rdb.ts';
 import {
   type StorageEntry,
@@ -2533,6 +2534,8 @@ export class StorageEngine {
         return (data.value as CuckooFilter).byteSize;
       case 'TopK-':
         return (data.value as TopK).byteSize;
+      case 'TDigest--':
+        return (data.value as TDigest).byteSize;
       default:
         return 0;
     }
@@ -2762,6 +2765,8 @@ export class StorageEngine {
         return 'cuckoofilter';
       case 'TopK-':
         return 'topk';
+      case 'TDigest--':
+        return 'tdigest';
       default:
         return 'raw';
     }
@@ -3133,5 +3138,228 @@ export class StorageEngine {
     const { entry, topk } = this.getTopKEntry(key);
     this.recordAccess(entry);
     return topk.info();
+  }
+
+  // --- T-Digest Streaming Quantile Estimator Methods ---
+
+  private getTDigestEntry(key: string): { entry: StorageEntry; tdigest: TDigest } {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      throw new Error('ERR T-Digest: key does not exist');
+    }
+    if (entry.data.type !== 'TDigest--') {
+      throw new WrongTypeError();
+    }
+    return { entry, tdigest: entry.data.value as TDigest };
+  }
+
+  private withTDigestRead<T>(key: string, fn: (tdigest: TDigest) => T): T {
+    const { entry, tdigest } = this.getTDigestEntry(key);
+    this.reclaimMemoryEstimate(key, entry.data);
+    try {
+      const result = fn(tdigest);
+      this.recordAccess(entry);
+      return result;
+    } finally {
+      this.trackMemoryEstimate(key, entry.data);
+    }
+  }
+
+  public tdigestCreate(key: string, compression: number = 100): boolean {
+    const existing = this.store.get(key);
+    if (existing && !this.isExpired(key, existing)) {
+      throw new Error('ERR T-Digest: key already exists');
+    }
+    const tdigest = new TDigest(compression);
+    const data: StorageData = { type: 'TDigest--', value: tdigest };
+    this.trackMemoryEstimate(key, data);
+
+    try {
+      this.memoryGovernor.evictIfNeeded();
+    } catch (err) {
+      this.reclaimMemoryEstimate(key, data);
+      throw err;
+    }
+
+    const now = Date.now();
+    this.store.set(key, {
+      data,
+      expiresAt: null,
+      createdAt: now,
+      updatedAt: now,
+      lastAccessTime: now,
+      lfuCounter: LFU_INIT_VAL,
+      lfuDecayTime: now,
+    });
+    return true;
+  }
+
+  public tdigestAdd(key: string, values: number[]): boolean {
+    const { entry, tdigest } = this.getTDigestEntry(key);
+    this.reclaimMemoryEstimate(key, entry.data);
+    try {
+      tdigest.add(values);
+    } finally {
+      this.trackMemoryEstimate(key, entry.data);
+    }
+    entry.updatedAt = Date.now();
+    this.recordAccess(entry);
+    return true;
+  }
+
+  public tdigestQuantile(key: string, quantiles: number[]): number[] {
+    return this.withTDigestRead(key, (td) => td.quantile(quantiles));
+  }
+
+  public tdigestCdf(key: string, values: number[]): number[] {
+    return this.withTDigestRead(key, (td) => td.cdf(values));
+  }
+
+  public tdigestMin(key: string): number {
+    const { entry, tdigest } = this.getTDigestEntry(key);
+    this.recordAccess(entry);
+    return tdigest.min;
+  }
+
+  public tdigestMax(key: string): number {
+    const { entry, tdigest } = this.getTDigestEntry(key);
+    this.recordAccess(entry);
+    return tdigest.max;
+  }
+
+  public tdigestRank(key: string, values: number[]): number[] {
+    return this.withTDigestRead(key, (td) => td.rank(values));
+  }
+
+  public tdigestRevRank(key: string, values: number[]): number[] {
+    return this.withTDigestRead(key, (td) => td.revRank(values));
+  }
+
+  public tdigestByRank(key: string, ranks: number[]): number[] {
+    return this.withTDigestRead(key, (td) => td.byRank(ranks));
+  }
+
+  public tdigestByRevRank(key: string, ranks: number[]): number[] {
+    return this.withTDigestRead(key, (td) => td.byRevRank(ranks));
+  }
+
+  public tdigestTrimmedMean(key: string, lowQ: number, highQ: number): number {
+    return this.withTDigestRead(key, (td) => td.trimmedMean(lowQ, highQ));
+  }
+
+  public tdigestReset(key: string): boolean {
+    const { entry, tdigest } = this.getTDigestEntry(key);
+    this.reclaimMemoryEstimate(key, entry.data);
+    tdigest.reset();
+    this.trackMemoryEstimate(key, entry.data);
+    entry.updatedAt = Date.now();
+    this.recordAccess(entry);
+    return true;
+  }
+
+  public tdigestInfo(key: string): TDigestInfo {
+    const { entry, tdigest } = this.getTDigestEntry(key);
+    this.recordAccess(entry);
+    return tdigest.info();
+  }
+
+  public tdigestMerge(
+    destKey: string,
+    srcKeys: string[],
+    options: { compression?: number; override?: boolean } = {}
+  ): boolean {
+    if (srcKeys.length === 0) {
+      throw new Error('ERR wrong number of source keys');
+    }
+    if (
+      options.compression !== undefined &&
+      (!Number.isFinite(options.compression) || options.compression < 1)
+    ) {
+      throw new Error('ERR compression must be >= 1');
+    }
+
+    const sources: TDigest[] = [];
+    let maxSrcCompression = 100;
+    for (let i = 0; i < srcKeys.length; i++) {
+      const srcEntry = this.store.get(srcKeys[i]!);
+      if (!srcEntry || this.isExpired(srcKeys[i]!, srcEntry)) {
+        throw new Error('ERR T-Digest: key does not exist');
+      }
+      if (srcEntry.data.type !== 'TDigest--') {
+        throw new WrongTypeError();
+      }
+      const td = srcEntry.data.value as TDigest;
+      sources.push(td);
+      if (i === 0 || td.compression > maxSrcCompression) {
+        maxSrcCompression = td.compression;
+      }
+    }
+
+    const destExisting = this.store.get(destKey);
+    const destAlive = destExisting !== undefined && !this.isExpired(destKey, destExisting);
+    if (destAlive && destExisting!.data.type !== 'TDigest--') {
+      throw new WrongTypeError();
+    }
+
+    const now = Date.now();
+
+    if (!destAlive || options.override) {
+      const targetCompression = options.compression ?? maxSrcCompression;
+      const merged = new TDigest(targetCompression);
+      merged.merge(sources);
+      const newData: StorageData = { type: 'TDigest--', value: merged };
+
+      if (destAlive && destExisting) {
+        this.reclaimMemoryEstimate(destKey, destExisting.data);
+      }
+      this.trackMemoryEstimate(destKey, newData);
+
+      try {
+        this.memoryGovernor.evictIfNeeded();
+      } catch (err) {
+        this.reclaimMemoryEstimate(destKey, newData);
+        if (destAlive && destExisting) {
+          this.trackMemoryEstimate(destKey, destExisting.data);
+        }
+        throw err;
+      }
+
+      this.store.set(destKey, {
+        data: newData,
+        expiresAt: null,
+        createdAt: destAlive && destExisting ? destExisting.createdAt : now,
+        updatedAt: now,
+        lastAccessTime: now,
+        lfuCounter: destAlive && destExisting?.lfuCounter !== undefined ? destExisting.lfuCounter : LFU_INIT_VAL,
+        lfuDecayTime: destAlive && destExisting?.lfuDecayTime !== undefined ? destExisting.lfuDecayTime : now,
+      });
+      if (destAlive && this.expires.has(destKey)) {
+        this.expires.delete(destKey);
+        this.removeFromExpiringList(destKey);
+      }
+      return true;
+    }
+
+    // Merge into existing destination digest without overriding its existing observations/compression
+    const destEntry = destExisting!;
+    const currentDigest = destEntry.data.value as TDigest;
+    const cloned = TDigest.deserialize(currentDigest.serialize());
+    cloned.merge(sources);
+    const updatedData: StorageData = { type: 'TDigest--', value: cloned };
+
+    this.reclaimMemoryEstimate(destKey, destEntry.data);
+    this.trackMemoryEstimate(destKey, updatedData);
+    try {
+      this.memoryGovernor.evictIfNeeded();
+    } catch (err) {
+      this.reclaimMemoryEstimate(destKey, updatedData);
+      this.trackMemoryEstimate(destKey, destEntry.data);
+      throw err;
+    }
+
+    destEntry.data = updatedData;
+    destEntry.updatedAt = now;
+    this.recordAccess(destEntry);
+    return true;
   }
 }
