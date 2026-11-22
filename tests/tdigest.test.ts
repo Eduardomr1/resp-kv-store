@@ -439,3 +439,164 @@ describe('TDigest RDB, DUMP/RESTORE & AOF Persistence Suite', () => {
     }
   });
 });
+
+describe('Server TCP TDigest Integration Suite', () => {
+  it('executes full suite of TDIGEST.* commands, introspection, DUMP/RESTORE, and OCC transactions over live TCP socket', async () => {
+    const port = 16450;
+    const server = new TCPServer({ port, host: '127.0.0.1' });
+    await server.start();
+
+    const createClient = async () => {
+      const socket = net.createConnection({ port, host: '127.0.0.1' });
+      await new Promise<void>((resolve, reject) => {
+        socket.once('connect', resolve);
+        socket.once('error', reject);
+      });
+      const parser = new RESPParser();
+      const responses: any[] = [];
+      socket.on('data', (chunk) => {
+        parser.feed(chunk);
+        for (const frame of parser.parse()) {
+          responses.push(frame);
+        }
+      });
+      const send = async (cmds: (string | Buffer)[]) => {
+        const target = responses.length + 1;
+        socket.write(RESPSerializer.encodeArray(cmds));
+        while (responses.length < target) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        return responses[target - 1];
+      };
+      return { socket, send };
+    };
+
+    const c1 = await createClient();
+    const c2 = await createClient();
+
+    try {
+      // 1. TDIGEST.CREATE & empty state semantics
+      assert.equal((await c1.send(['TDIGEST.CREATE', 'rt:lat', 'COMPRESSION', '100'])).value, 'OK');
+      const dupErr = await c1.send(['TDIGEST.CREATE', 'rt:lat']);
+      assert.equal(dupErr.type, 'error');
+      assert.match(dupErr.value, /key already exists/);
+
+      const badComp = await c1.send(['TDIGEST.CREATE', 'rt:bad', 'COMPRESSION', '0']);
+      assert.equal(badComp.type, 'error');
+
+      assert.equal((await c1.send(['TDIGEST.MIN', 'rt:lat'])).value.toString('utf8'), 'nan');
+      assert.equal((await c1.send(['TDIGEST.MAX', 'rt:lat'])).value.toString('utf8'), 'nan');
+      const emptyRank = await c1.send(['TDIGEST.RANK', 'rt:lat', '10']);
+      assert.deepEqual(emptyRank.value.map((v: any) => v.value), [-2]);
+
+      // 2. TDIGEST.ADD & validation
+      assert.equal((await c1.send(['TDIGEST.ADD', 'rt:lat', '10', '20', '30', '40', '50'])).value, 'OK');
+      const badFloat = await c1.send(['TDIGEST.ADD', 'rt:lat', 'not-a-float']);
+      assert.equal(badFloat.type, 'error');
+
+      // 3. MIN, MAX, QUANTILE, CDF, RANK, REVRANK, BYRANK, BYREVRANK, TRIMMED_MEAN
+      assert.equal((await c1.send(['TDIGEST.MIN', 'rt:lat'])).value.toString('utf8'), '10');
+      assert.equal((await c1.send(['TDIGEST.MAX', 'rt:lat'])).value.toString('utf8'), '50');
+
+      const qRes = await c1.send(['TDIGEST.QUANTILE', 'rt:lat', '0', '0.5', '1']);
+      assert.deepEqual(
+        qRes.value.map((v: any) => Number(v.value.toString('utf8'))),
+        [10, 30, 50]
+      );
+
+      const badQ = await c1.send(['TDIGEST.QUANTILE', 'rt:lat', '1.5']);
+      assert.equal(badQ.type, 'error');
+
+      const cdfRes = await c1.send(['TDIGEST.CDF', 'rt:lat', '5', '30', '60']);
+      assert.deepEqual(
+        cdfRes.value.map((v: any) => Number(v.value.toString('utf8'))),
+        [0, 0.5, 1]
+      );
+
+      const rankRes = await c1.send(['TDIGEST.RANK', 'rt:lat', '5', '10', '30', '50', '60']);
+      assert.deepEqual(rankRes.value.map((v: any) => v.value), [-1, 0, 2, 4, 5]);
+
+      const revRankRes = await c1.send(['TDIGEST.REVRANK', 'rt:lat', '10', '50', '60']);
+      assert.deepEqual(revRankRes.value.map((v: any) => v.value), [4, 0, -1]);
+
+      const byRankRes = await c1.send(['TDIGEST.BYRANK', 'rt:lat', '0', '2', '4', '5']);
+      assert.deepEqual(
+        byRankRes.value.map((v: any) => v.value.toString('utf8')),
+        ['10', '30', '50', 'inf']
+      );
+
+      const byRevRankRes = await c1.send(['TDIGEST.BYREVRANK', 'rt:lat', '0', '4', '5']);
+      assert.deepEqual(
+        byRevRankRes.value.map((v: any) => v.value.toString('utf8')),
+        ['50', '10', '-inf']
+      );
+
+      const badRank = await c1.send(['TDIGEST.BYRANK', 'rt:lat', '-1']);
+      assert.equal(badRank.type, 'error');
+
+      const tmean = await c1.send(['TDIGEST.TRIMMED_MEAN', 'rt:lat', '0.2', '0.8']);
+      assert.equal(Number(tmean.value.toString('utf8')), 30);
+
+      // 4. TDIGEST.INFO & Introspection
+      const infoRes = await c1.send(['TDIGEST.INFO', 'rt:lat']);
+      const infoFlat = infoRes.value.map((v: any) =>
+        Buffer.isBuffer(v.value) ? v.value.toString('utf8') : v.value
+      );
+      assert.equal(infoFlat[0], 'Compression');
+      assert.equal(infoFlat[1], 100);
+      assert.equal(infoFlat[12], 'Observations');
+      assert.equal(infoFlat[13], 5);
+
+      assert.equal((await c1.send(['TYPE', 'rt:lat'])).value, 'TDigest--');
+      assert.equal((await c1.send(['OBJECT', 'ENCODING', 'rt:lat'])).value.toString('utf8'), 'tdigest');
+      const memRes = await c1.send(['MEMORY', 'USAGE', 'rt:lat']);
+      assert.equal(memRes.type, 'integer');
+      assert.ok(memRes.value > 0);
+
+      // 5. TDIGEST.MERGE & OVERRIDE
+      assert.equal((await c1.send(['TDIGEST.CREATE', 'rt:lat2', 'COMPRESSION', '200'])).value, 'OK');
+      assert.equal((await c1.send(['TDIGEST.ADD', 'rt:lat2', '60', '70', '80'])).value, 'OK');
+      assert.equal(
+        (await c1.send(['TDIGEST.MERGE', 'rt:combined', '2', 'rt:lat', 'rt:lat2'])).value,
+        'OK'
+      );
+      assert.equal((await c1.send(['TDIGEST.MAX', 'rt:combined'])).value.toString('utf8'), '80');
+      assert.equal(
+        (await c1.send(['TDIGEST.MERGE', 'rt:combined', '1', 'rt:lat2', 'COMPRESSION', '50', 'OVERRIDE'])).value,
+        'OK'
+      );
+      const combInfo = await c1.send(['TDIGEST.INFO', 'rt:combined']);
+      assert.equal(combInfo.value[1].value, 50);
+      assert.equal(combInfo.value[13].value, 3);
+
+      // 6. DUMP & RESTORE over TCP
+      const dumped = await c1.send(['DUMP', 'rt:lat']);
+      assert.equal(dumped.type, 'bulk_string');
+      assert.equal((await c1.send(['RESTORE', 'rt:lat:copy', '0', dumped.value])).value, 'OK');
+      assert.equal((await c1.send(['TDIGEST.MAX', 'rt:lat:copy'])).value.toString('utf8'), '50');
+
+      // 7. WATCH + MULTI/EXEC OCC abort on concurrent TDIGEST.ADD
+      assert.equal((await c1.send(['WATCH', 'rt:lat'])).value, 'OK');
+      assert.equal((await c1.send(['MULTI'])).value, 'OK');
+      assert.equal((await c1.send(['TDIGEST.ADD', 'rt:lat', '999'])).value, 'QUEUED');
+
+      await c2.send(['TDIGEST.ADD', 'rt:lat', '120']);
+      const execAborted = await c1.send(['EXEC']);
+      assert.equal(execAborted.type, 'null'); // *-1\r\n on OCC conflict
+      assert.equal((await c1.send(['TDIGEST.MAX', 'rt:lat'])).value.toString('utf8'), '120');
+
+      // 8. TDIGEST.RESET & WRONGTYPE enforcement
+      assert.equal((await c1.send(['TDIGEST.RESET', 'rt:lat'])).value, 'OK');
+      assert.equal((await c1.send(['TDIGEST.MIN', 'rt:lat'])).value.toString('utf8'), 'nan');
+
+      await c1.send(['SET', 'plain:key', 'hello']);
+      const wrongTypeRes = await c1.send(['TDIGEST.ADD', 'plain:key', '1']);
+      assert.equal(wrongTypeRes.type, 'error');
+      assert.match(wrongTypeRes.value, /^WRONGTYPE/);
+    } finally {
+      c1.socket.destroy();
+      c2.socket.destroy();
+      await server.stop();
+    }
+  });
+});
