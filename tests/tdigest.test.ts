@@ -293,3 +293,149 @@ describe('StorageEngine TDigest Lifecycle Suite', () => {
     }
   });
 });
+
+describe('TDigest RDB, DUMP/RESTORE & AOF Persistence Suite', () => {
+  const makeTmp = (prefix: string, ext: string) =>
+    path.join(os.tmpdir(), `resp_kv_td_${prefix}_${Date.now()}_${process.pid}_${Math.random().toString(36).slice(2, 8)}.${ext}`);
+  const cleanup = (p: string) => {
+    if (fs.existsSync(p)) {
+      try { fs.unlinkSync(p); } catch {}
+    }
+  };
+
+  it('persists and reloads TDigest across RDB v11 snapshots with TTL and corrupt payload rejection', () => {
+    const rdbFile = makeTmp('snapshot', 'rdb');
+    const src = new StorageEngine();
+    const dst = new StorageEngine();
+
+    try {
+      const futureExp = Date.now() + 180_000;
+      src.tdigestCreate('rdb:lat', 150);
+      const batch: number[] = [];
+      for (let i = 1; i <= 800; i++) batch.push(i * 1.25);
+      src.tdigestAdd('rdb:lat', batch);
+      src.pexpireat('rdb:lat', futureExp);
+
+      RDBEncoder.save(rdbFile, src);
+      assert.equal(RDBDecoder.load(rdbFile, dst), true);
+
+      assert.equal(dst.type('rdb:lat'), 'TDigest--');
+      assert.equal(dst.objectEncoding('rdb:lat'), 'tdigest');
+      assert.equal(dst.pexpiretime('rdb:lat'), futureExp);
+      assert.deepEqual(dst.tdigestInfo('rdb:lat'), src.tdigestInfo('rdb:lat'));
+      assert.deepEqual(dst.tdigestQuantile('rdb:lat', [0, 0.5, 0.99, 1]), src.tdigestQuantile('rdb:lat', [0, 0.5, 0.99, 1]));
+
+      // Corrupt RDB buffer fails with CorruptRDBError
+      const rdbBuf = RDBEncoder.encode(src);
+      const tampered = Buffer.from(rdbBuf);
+      tampered[tampered.length - 10]! ^= 0xff;
+      const errTarget = new StorageEngine();
+      try {
+        assert.throws(() => RDBDecoder.decode(tampered, errTarget), CorruptRDBError);
+      } finally {
+        errTarget.close();
+      }
+    } finally {
+      src.close();
+      dst.close();
+      cleanup(rdbFile);
+    }
+  });
+
+  it('supports DUMP and RESTORE with TTL, REPLACE, ABSTTL, BUSYKEY, and checksum protection', () => {
+    const engine = new StorageEngine();
+    try {
+      engine.tdigestCreate('dump_src', 100);
+      engine.tdigestAdd('dump_src', [5, 10, 15, 20, 25, 100]);
+
+      const payload = engine.dump('dump_src');
+      assert.ok(payload && payload.length > 11);
+
+      engine.restore('dump_clone', 30_000, payload);
+      assert.equal(engine.type('dump_clone'), 'TDigest--');
+      assert.equal(engine.tdigestMin('dump_clone'), 5);
+      assert.equal(engine.tdigestMax('dump_clone'), 100);
+      assert.ok(engine.pttl('dump_clone') > 1000 && engine.pttl('dump_clone') <= 30_000);
+
+      assert.throws(() => engine.restore('dump_clone', 0, payload), /BUSYKEY/);
+
+      const absFuture = Date.now() + 90_000;
+      engine.restore('dump_clone', absFuture, payload, { replace: true, absttl: true });
+      assert.equal(engine.pexpiretime('dump_clone'), absFuture);
+
+      const badPayload = Buffer.from(payload);
+      badPayload[3]! ^= 0x55;
+      assert.throws(() => engine.restore('dump_clone', 0, badPayload, { replace: true }), CorruptRDBError);
+    } finally {
+      engine.close();
+    }
+  });
+
+  it('recovers TDigest commands via AOF replay and compacts via BGREWRITEAOF', async () => {
+    const aofPath = makeTmp('appendonly', 'aof');
+    const e1 = new StorageEngine({
+      aofEnabled: true,
+      aofFilePath: aofPath,
+      aofFsyncPolicy: 'always',
+    });
+
+    try {
+      e1.tdigestCreate('aof:s1', 100);
+      for (let i = 1; i <= 400; i++) {
+        e1.tdigestAdd('aof:s1', [i]);
+      }
+      e1.tdigestCreate('aof:s2', 100);
+      e1.tdigestAdd('aof:s2', [401, 402, 403]);
+      e1.tdigestMerge('aof:merged', ['aof:s1', 'aof:s2'], { compression: 120 });
+
+      e1.tdigestCreate('aof:reset_test', 100);
+      e1.tdigestAdd('aof:reset_test', [10, 20]);
+      e1.tdigestReset('aof:reset_test');
+      e1.tdigestAdd('aof:reset_test', [99]);
+    } finally {
+      e1.close();
+    }
+
+    // 1. Replay raw command log before rewrite
+    const eReplay = new StorageEngine({
+      aofEnabled: true,
+      aofFilePath: aofPath,
+      aofFsyncPolicy: 'always',
+    });
+    let bloatedSize = 0;
+    let compactedSize = 0;
+
+    try {
+      assert.equal(eReplay.tdigestInfo('aof:merged').observations, 403);
+      assert.equal(eReplay.tdigestInfo('aof:merged').compression, 120);
+      assert.equal(eReplay.tdigestMax('aof:merged'), 403);
+      assert.equal(eReplay.tdigestInfo('aof:reset_test').observations, 1);
+      assert.equal(eReplay.tdigestMin('aof:reset_test'), 99);
+
+      bloatedSize = fs.statSync(aofPath).size;
+      await eReplay.getAOF()!.rewrite(eReplay);
+      compactedSize = fs.statSync(aofPath).size;
+      assert.ok(compactedSize < bloatedSize, `Expected ${compactedSize} < ${bloatedSize}`);
+    } finally {
+      eReplay.close();
+    }
+
+    // 2. Recover from compacted RESTORE-based AOF snapshot
+    const eCompacted = new StorageEngine({
+      aofEnabled: true,
+      aofFilePath: aofPath,
+      aofFsyncPolicy: 'no',
+    });
+
+    try {
+      assert.equal(eCompacted.type('aof:merged'), 'TDigest--');
+      assert.equal(eCompacted.tdigestInfo('aof:merged').observations, 403);
+      assert.equal(eCompacted.tdigestMax('aof:merged'), 403);
+      assert.ok(Math.abs(eCompacted.tdigestQuantile('aof:merged', [0.99])[0]! - 399) < 3);
+      assert.equal(eCompacted.tdigestMin('aof:reset_test'), 99);
+    } finally {
+      eCompacted.close();
+      cleanup(aofPath);
+    }
+  });
+});
