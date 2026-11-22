@@ -107,16 +107,22 @@ Diseñado con estándares de **Systems & Backend Core Engineering**: seguridad b
 - Al producirse un `LPUSH` o `RPUSH`, el elemento se entrega directamente al consumidor bloqueado más antiguo (`signalPush`) sin escribir temporalmente en la lista.
 - Soporte para timeouts de expiración devolviendo `*-1\r\n` y limpieza automática de registros en desconexión súbita del socket.
 
-### 7. Persistencia Dual: AOF y Snapshots RDB
+### 7. Persistencia Dual: AOF, Snapshots RDB Extendidos y `DUMP`/`RESTORE`
 - **AOF (Append-Only File)**:
   - Registro de transacciones Write-Ahead Log serializado en formato nativo RESP.
   - Políticas de sincronización configurables: `always` (fsync por comando), `everysec` (flush asíncrono cada segundo), y `no` (delegado al OS).
-  - Reescritura atómica en segundo plano (`BGREWRITEAOF`) mediante archivo temporal y renombrado atómico para compactación.
-  - Replay automático al reiniciar el servidor.
-- **RDB (Snapshot Binario `REDIS0011`)**:
-  - Volcado binario compacto de todos los tipos de datos con prefijos de longitud, opcodes de tipos (`0x00` a `0x04`) y expiraciones en milisegundos (`0xFC`).
-  - Integridad asegurada mediante checksum de 64 bits (CRC64).
+  - Reescritura atómica en segundo plano (`BGREWRITEAOF`) mediante archivo temporal y renombrado atómico para compactación, preservando también estructuras probabilísticas (`MBbloom--`, `CMSketch-`, `Cuckoo---`, `TopK-`) y `Streams` sin pérdida de estado.
+  - Replay automático al reiniciar el servidor (incluyendo comandos `RESTORE` binarios).
+- **RDB (Snapshot Binario `REDIS0011` para los 10 tipos de datos)**:
+  - Volcado binario compacto con prefijos de longitud y soporte exhaustivo para:
+    - Tipos base (`0x00`..`0x04`): Strings, Lists, Sets, Sorted Sets y Hashes.
+    - Streams (`0x0F` / `TYPE_STREAM`): preservando entradas binarias y el `lastId` exacto incluso tras recorte `MAXLEN 0`.
+    - Módulos Probabilísticos (`0x07` / `TYPE_MODULE_2`): codecs binarios deterministas versionados para `MBbloom--` (Bloom Filter), `CMSketch-` (Count-Min Sketch), `Cuckoo---` (Cuckoo Filter) y `TopK-` (HeavyKeeper + Min-Heap), con validación de cotas previa a la asignación de memoria.
+  - Expiraciones en milisegundos (`0xFC`) libres de opcodes huérfanos, descarte automático de claves expiradas en carga e integridad asegurada mediante checksum de 64 bits (CRC64).
   - Operaciones síncronas (`SAVE`) y no bloqueantes en background (`BGSAVE`).
+- **Migración y Serialización por Clave (`DUMP` / `RESTORE`)**:
+  - `DUMP key`: serializa cualquier tipo soportado (incluidos Streams y estructuras probabilísticas) al formato binario oficial `[opcode][payload][uint16LE version=11][uint64LE CRC64]`.
+  - `RESTORE key ttl serialized-value [REPLACE] [ABSTTL]`: valida versión y CRC64 antes de mutar el almacenamiento, aplica protección `-BUSYKEY`, soporta TTL relativo o absoluto en milisegundos, revierte memoria limpiamente ante `-OOM`, notifica `WATCH` (OCC) y se propaga en replicación maestro-réplica.
 
 ### 8. Replicación Maestro-Réplica (PSYNC v2)
 - Replicación continua mediante backlog circular de 1 MB (`master_repl_offset`).
@@ -343,6 +349,10 @@ redis-cli -p 6379 TOPK.INCRBY trending_endpoints "/api/auth" 120 "/api/orders" 8
 redis-cli -p 6379 TOPK.LIST trending_endpoints WITHCOUNT
 # Salida: 1) "/api/auth" 2) (integer) 120 3) "/api/orders" 4) (integer) 85 5) "/api/search" 6) (integer) 40
 
+# Serialización binaria por clave (DUMP / RESTORE) y snapshot RDB
+redis-cli -p 6379 DUMP trending_endpoints
+redis-cli -p 6379 RESTORE trending_endpoints_backup 60000 "<payload-binario>" REPLACE
+
 redis-cli -p 6379 SAVE
 redis-cli -p 6379 INFO
 ```
@@ -351,7 +361,7 @@ redis-cli -p 6379 INFO
 
 ## 🧪 Pruebas Unitarias y de Integración
 
-El proyecto incluye 24 archivos de pruebas (26 suites) con **171 pruebas automatizadas** que cubren todas las ramas del sistema:
+El proyecto incluye 25 archivos de pruebas (30 suites) con **185 pruebas automatizadas** que cubren todas las ramas del sistema:
 
 ```bash
 npm test
@@ -380,8 +390,9 @@ npm test
 20. `tests/geo.test.ts`: Indexación geoespacial, geohashes de 52 bits y búsqueda por radio geodésico Haversine.
 21. `tests/cuckoo.test.ts`: Cuckoo Filter con hashing de desplazamiento parcial, eliminación dinámica y comandos RESP en vivo.
 22. `tests/topk.test.ts`: Top-K HeavyKeeper (decaimiento exponencial, Min-Heap, ciclo de vida en `StorageEngine`, persistencia/compactación AOF, transacciones OCC y comandos `TOPK.*` en vivo).
+23. `tests/rdb_extended.test.ts`: Codecs binarios deterministas, snapshots RDB v11 para `TYPE_STREAM` y `TYPE_MODULE_2` (`BloomFilter`, `CountMinSketch`, `CuckooFilter`, `TopK`), detección de corrupción/opcodes huérfanos, comandos `DUMP`/`RESTORE` (con `REPLACE`, `ABSTTL`, `-BUSYKEY`, rollback OOM, `WATCH` OCC), compactación AOF probabilística y replicación TCP en vivo.
 
-**Resultado de ejecución**: `171 pass, 0 fail (100% éxito)`.
+**Resultado de ejecución**: `185 pass, 0 fail (100% éxito)`.
 
 ---
 
@@ -442,8 +453,8 @@ resp-kv-store/
 │   │   ├── engine.ts            # Motor de almacenamiento polimórfico y TTL
 │   │   ├── geo.ts               # Indexación geoespacial con codificación Geohash 52-bit
 │   │   ├── hll.ts               # HyperLogLog de 16,384 registros y media armónica
-│   │   ├── rdb.ts
-│   │   ├── rdb_types.ts
+│   │   ├── rdb.ts               # Encoder/Decoder RDB v11 (core, TYPE_STREAM, TYPE_MODULE_2) y DUMP/RESTORE
+│   │   ├── rdb_types.ts         # Constantes, opcodes RDB v11 y etiquetas de módulos probabilísticos
 │   │   ├── skiplist.ts
 │   │   ├── stream.ts
 │   │   ├── topk.ts              # Top-K HeavyKeeper con decaimiento exponencial y Min-Heap acotado
@@ -453,7 +464,7 @@ resp-kv-store/
 │   └── transactions/            # Engine de transacciones MULTI/EXEC y bloqueo optimista WATCH
 │       ├── manager.ts
 │       └── types.ts
-├── tests/                       # 24 archivos de pruebas unitarias y de integración (171 tests)
+├── tests/                       # 25 archivos de pruebas unitarias y de integración (185 tests)
 ├── package.json
 └── tsconfig.json
 ```
