@@ -111,13 +111,13 @@ Diseñado con estándares de **Systems & Backend Core Engineering**: seguridad b
 - **AOF (Append-Only File)**:
   - Registro de transacciones Write-Ahead Log serializado en formato nativo RESP.
   - Políticas de sincronización configurables: `always` (fsync por comando), `everysec` (flush asíncrono cada segundo), y `no` (delegado al OS).
-  - Reescritura atómica en segundo plano (`BGREWRITEAOF`) mediante archivo temporal y renombrado atómico para compactación, preservando también estructuras probabilísticas (`MBbloom--`, `CMSketch-`, `Cuckoo---`, `TopK-`) y `Streams` sin pérdida de estado.
+  - Reescritura atómica en segundo plano (`BGREWRITEAOF`) mediante archivo temporal y renombrado atómico para compactación, preservando también estructuras probabilísticas (`MBbloom--`, `CMSketch-`, `Cuckoo---`, `TopK-`, `TDigest--`) y `Streams` sin pérdida de estado.
   - Replay automático al reiniciar el servidor (incluyendo comandos `RESTORE` binarios).
-- **RDB (Snapshot Binario `REDIS0011` para los 10 tipos de datos)**:
+- **RDB (Snapshot Binario `REDIS0011` para los 11 tipos de datos)**:
   - Volcado binario compacto con prefijos de longitud y soporte exhaustivo para:
     - Tipos base (`0x00`..`0x04`): Strings, Lists, Sets, Sorted Sets y Hashes.
     - Streams (`0x0F` / `TYPE_STREAM`): preservando entradas binarias y el `lastId` exacto incluso tras recorte `MAXLEN 0`.
-    - Módulos Probabilísticos (`0x07` / `TYPE_MODULE_2`): codecs binarios deterministas versionados para `MBbloom--` (Bloom Filter), `CMSketch-` (Count-Min Sketch), `Cuckoo---` (Cuckoo Filter) y `TopK-` (HeavyKeeper + Min-Heap), con validación de cotas previa a la asignación de memoria.
+    - Módulos Probabilísticos (`0x07` / `TYPE_MODULE_2`): codecs binarios deterministas versionados para `MBbloom--` (Bloom Filter), `CMSketch-` (Count-Min Sketch), `Cuckoo---` (Cuckoo Filter), `TopK-` (HeavyKeeper + Min-Heap) y `TDigest--` (Streaming Quantile Estimator), con validación de cotas previa a la asignación de memoria.
   - Expiraciones en milisegundos (`0xFC`) libres de opcodes huérfanos, descarte automático de claves expiradas en carga e integridad asegurada mediante checksum de 64 bits (CRC64).
   - Operaciones síncronas (`SAVE`) y no bloqueantes en background (`BGSAVE`).
 - **Migración y Serialización por Clave (`DUMP` / `RESTORE`)**:
@@ -251,9 +251,27 @@ Diseñado con estándares de **Systems & Backend Core Engineering**: seguridad b
   - `TOPK.LIST key [WITHCOUNT]`: Lista el Top-K ordenado de forma descendente por frecuencia, con conteos opcionales.
   - `TOPK.INFO key`: Retorna los parámetros de configuración (`k`, `width`, `depth`, `decay`).
 
-### 21. Diagnóstico de Memoria y Codificación
+### 21. T-Digest Streaming Quantile Estimator (Escala $k_1$ / p99 y p99.9)
+- Estructura probabilística de flujo continuo basada en **Merging T-Digest** de Dunning para estimar percentiles extremos (`p95`, `p99`, `p99.9`), rangos y distribuciones acumuladas en memoria estrictamente acotada $O(\text{compression})$.
+- **Función de Escala $k_1$ (Arcsin) & Buffer Flushing**:
+  - Emplea $k_1(q, \delta) = \frac{\delta}{2\pi} \arcsin(2q - 1)$, concentrando mayor densidad de centroides en las colas ($q \to 0, q \to 1$) mientras comprime la región central ($q \approx 0.5$).
+  - Mantiene un buffer de muestras no fusionadas (`unmerged`) que ejecuta pasadas alternadas izquierda-derecha y derecha-izquierda al vaciarse (`compress`), evitando deriva de cuantización incluso sobre streams ordenados, y registra `min`, `max`, `totalWeight` y `unmergedCount` exactos.
+- Comandos soportados:
+  - `TDIGEST.CREATE key [COMPRESSION compression]`: Crea un T-Digest con factor de compresión configurable (por defecto `100`).
+  - `TDIGEST.ADD key value [value ...]`: Inserta observaciones numéricas en streaming dentro del buffer de centroides.
+  - `TDIGEST.QUANTILE key quantile [quantile ...]`: Estima valores para uno o varios cuantiles en $[0, 1]$ (p. ej. `0.5`, `0.99`, `0.999`).
+  - `TDIGEST.CDF key value [value ...]`: Estima la función de distribución acumulada empírica para cada valor.
+  - `TDIGEST.MIN key` / `TDIGEST.MAX key`: Retornan el mínimo y máximo exactos observados (`nan` si está vacío).
+  - `TDIGEST.RANK key value [value ...]` / `TDIGEST.REVRANK key value [value ...]`: Estiman el rango ascendente o descendente de cada valor (`-2` si está vacío, `-1` fuera de límite inferior/superior).
+  - `TDIGEST.BYRANK key rank [rank ...]` / `TDIGEST.BYREVRANK key rank [rank ...]`: Estiman el valor asociado a uno o varios rangos enteros no negativos.
+  - `TDIGEST.TRIMMED_MEAN key low_cut_quantile high_cut_quantile`: Calcula la media recortada (*trimmed mean*) descartando colas fuera de `[low, high]`.
+  - `TDIGEST.RESET key`: Reinicia centroides, buffer y estadísticas manteniendo la compresión configurada.
+  - `TDIGEST.INFO key`: Retorna metadatos completos (`Compression`, `Capacity`, `Merged nodes`, `Unmerged nodes`, `Merged weight`, `Unmerged weight`, `Observations`, `Total compressions`, `Memory usage`).
+  - `TDIGEST.MERGE destination-key numkeys source-key [source-key ...] [COMPRESSION compression] [OVERRIDE]`: Fusiona múltiples T-Digests conservando exactitud en colas.
+
+### 22. Diagnóstico de Memoria y Codificación
 - `MEMORY USAGE key`: Estimación de memoria en bytes consumida por una clave y su estructura interna.
-- `OBJECT ENCODING key`: Retorna el tipo de representación interna en memoria (`embstr`, `raw`, `hashtable`, `skiplist`, `quicklist`, `bloomfilter`, `count-min-sketch`, `cuckoofilter`, `topk`).
+- `OBJECT ENCODING key`: Retorna el tipo de representación interna en memoria (`embstr`, `raw`, `hashtable`, `skiplist`, `quicklist`, `bloomfilter`, `count-min-sketch`, `cuckoofilter`, `topk`, `tdigest`).
 - `DBSIZE`: Retorna el número total de claves presentes en la base de datos.
 
 ---
@@ -349,6 +367,20 @@ redis-cli -p 6379 TOPK.INCRBY trending_endpoints "/api/auth" 120 "/api/orders" 8
 redis-cli -p 6379 TOPK.LIST trending_endpoints WITHCOUNT
 # Salida: 1) "/api/auth" 2) (integer) 120 3) "/api/orders" 4) (integer) 85 5) "/api/search" 6) (integer) 40
 
+# T-Digest Streaming Quantile Estimator (p99 / p99.9)
+redis-cli -p 6379 TDIGEST.CREATE api:latency_ms COMPRESSION 100
+# Salida: OK
+redis-cli -p 6379 TDIGEST.ADD api:latency_ms 12.4 18.1 24.0 41.2 185.7 420.5
+# Salida: OK
+redis-cli -p 6379 TDIGEST.QUANTILE api:latency_ms 0.5 0.95 0.99
+# Salida: 1) "32.6"  2) "373.54"  3) "420.5"
+redis-cli -p 6379 TDIGEST.CDF api:latency_ms 25 200
+# Salida: 1) "0.5174418604651163"  2) "0.8400334448160535"
+redis-cli -p 6379 TDIGEST.TRIMMED_MEAN api:latency_ms 0.1 0.9
+# Salida: "67.25"
+redis-cli -p 6379 TDIGEST.INFO api:latency_ms
+# Salida: Compression 100, Capacity 200, Observations 6, ...
+
 # Serialización binaria por clave (DUMP / RESTORE) y snapshot RDB
 redis-cli -p 6379 DUMP trending_endpoints
 redis-cli -p 6379 RESTORE trending_endpoints_backup 60000 "<payload-binario>" REPLACE
@@ -361,7 +393,7 @@ redis-cli -p 6379 INFO
 
 ## 🧪 Pruebas Unitarias y de Integración
 
-El proyecto incluye 25 archivos de pruebas (30 suites) con **185 pruebas automatizadas** que cubren todas las ramas del sistema:
+El proyecto incluye 26 archivos de pruebas (34 suites) con **196 pruebas automatizadas** que cubren todas las ramas del sistema:
 
 ```bash
 npm test
@@ -391,8 +423,9 @@ npm test
 21. `tests/cuckoo.test.ts`: Cuckoo Filter con hashing de desplazamiento parcial, eliminación dinámica y comandos RESP en vivo.
 22. `tests/topk.test.ts`: Top-K HeavyKeeper (decaimiento exponencial, Min-Heap, ciclo de vida en `StorageEngine`, persistencia/compactación AOF, transacciones OCC y comandos `TOPK.*` en vivo).
 23. `tests/rdb_extended.test.ts`: Codecs binarios deterministas, snapshots RDB v11 para `TYPE_STREAM` y `TYPE_MODULE_2` (`BloomFilter`, `CountMinSketch`, `CuckooFilter`, `TopK`), detección de corrupción/opcodes huérfanos, comandos `DUMP`/`RESTORE` (con `REPLACE`, `ABSTTL`, `-BUSYKEY`, rollback OOM, `WATCH` OCC), compactación AOF probabilística y replicación TCP en vivo.
+24. `tests/tdigest.test.ts`: T-Digest Streaming Quantile Estimator (escala $k_1$, precisión en colas p99/p99.9 con memoria acotada, `CDF`/`RANK`/`BYRANK`/`TRIMMED_MEAN`/`MERGE`, serialización binaria, ciclo de vida en `StorageEngine`, persistencia RDB/DUMP/RESTORE/AOF y suite completa `TDIGEST.*` sobre socket TCP en vivo).
 
-**Resultado de ejecución**: `185 pass, 0 fail (100% éxito)`.
+**Resultado de ejecución**: `196 pass, 0 fail (100% éxito)`.
 
 ---
 
@@ -457,6 +490,7 @@ resp-kv-store/
 │   │   ├── rdb_types.ts         # Constantes, opcodes RDB v11 y etiquetas de módulos probabilísticos
 │   │   ├── skiplist.ts
 │   │   ├── stream.ts
+│   │   ├── tdigest.ts           # T-Digest Streaming Quantile Estimator (escala k1 arcsin)
 │   │   ├── topk.ts              # Top-K HeavyKeeper con decaimiento exponencial y Min-Heap acotado
 │   │   └── types.ts
 │   ├── telemetry/               # Telemetría de latencia y monitoreo de Slowlog
@@ -464,7 +498,7 @@ resp-kv-store/
 │   └── transactions/            # Engine de transacciones MULTI/EXEC y bloqueo optimista WATCH
 │       ├── manager.ts
 │       └── types.ts
-├── tests/                       # 25 archivos de pruebas unitarias y de integración (185 tests)
+├── tests/                       # 26 archivos de pruebas unitarias y de integración (196 tests)
 ├── package.json
 └── tsconfig.json
 ```
