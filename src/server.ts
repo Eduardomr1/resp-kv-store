@@ -206,6 +206,7 @@ export class TCPServer {
     'BF.RESERVE', 'BF.ADD', 'BF.MADD', 'CMS.INITBYDIM', 'CMS.INITBYPROB', 'CMS.INCRBY', 'CMS.MERGE',
     'CF.RESERVE', 'CF.ADD', 'CF.ADDNX', 'CF.INSERT', 'CF.DEL',
     'TOPK.RESERVE', 'TOPK.ADD', 'TOPK.INCRBY',
+    'TDIGEST.CREATE', 'TDIGEST.ADD', 'TDIGEST.RESET', 'TDIGEST.MERGE',
     'RESTORE'
   ]);
 
@@ -214,6 +215,22 @@ export class TCPServer {
     const num = Number(raw);
     if (!Number.isSafeInteger(num)) return null;
     return num;
+  }
+
+  private static parseStrictFloat(raw: string): number | null {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) return null;
+    return num;
+  }
+
+  private static formatFloat(val: number): string {
+    if (Number.isNaN(val)) return 'nan';
+    if (val === Infinity) return 'inf';
+    if (val === -Infinity) return '-inf';
+    if (Object.is(val, -0)) return '0';
+    return val.toString();
   }
 
   private touchKeysForCommand(commandName: string, args: RESPValue[]): void {
@@ -2271,6 +2288,333 @@ export class TCPServer {
               info.decay.toString(),
             ]);
           } catch (err: any) {
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        // =======================
+        // T-DIGEST QUANTILES (TDIGEST)
+        // =======================
+        case 'TDIGEST.CREATE': {
+          if (args.length !== 2 && args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.create' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          let compression = 100;
+          if (args.length === 4) {
+            const opt = (args[2] as any).value.toString('utf8').toUpperCase();
+            if (opt !== 'COMPRESSION') {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR syntax error in TDIGEST.CREATE');
+            }
+            const parsed = TCPServer.parseStrictInt((args[3] as any).value.toString('utf8'));
+            if (parsed === null || parsed < 1) {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR compression must be a positive integer');
+            }
+            compression = parsed;
+          }
+          try {
+            this.engine.tdigestCreate(key, compression);
+            this.lastMutatedKeys = [key];
+            return RESP_CONSTANTS.OK;
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.ADD': {
+          if (args.length < 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.add' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const values: number[] = [];
+          for (let i = 2; i < args.length; i++) {
+            const val = TCPServer.parseStrictFloat((args[i] as any).value.toString('utf8'));
+            if (val === null) {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR value is not a valid float');
+            }
+            values.push(val);
+          }
+          try {
+            this.engine.tdigestAdd(key, values);
+            this.lastMutatedKeys = [key];
+            return RESP_CONSTANTS.OK;
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.QUANTILE': {
+          if (args.length < 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.quantile' command");
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          const quantiles: number[] = [];
+          for (let i = 2; i < args.length; i++) {
+            const q = TCPServer.parseStrictFloat((args[i] as any).value.toString('utf8'));
+            if (q === null || q < 0 || q > 1) {
+              return RESPSerializer.encodeError('ERR quantile must be in [0, 1]');
+            }
+            quantiles.push(q);
+          }
+          try {
+            const res = this.engine.tdigestQuantile(key, quantiles);
+            return RESPSerializer.encodeArray(res.map(TCPServer.formatFloat));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.CDF': {
+          if (args.length < 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.cdf' command");
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          const values: number[] = [];
+          for (let i = 2; i < args.length; i++) {
+            const val = TCPServer.parseStrictFloat((args[i] as any).value.toString('utf8'));
+            if (val === null) {
+              return RESPSerializer.encodeError('ERR value is not a valid float');
+            }
+            values.push(val);
+          }
+          try {
+            const res = this.engine.tdigestCdf(key, values);
+            return RESPSerializer.encodeArray(res.map(TCPServer.formatFloat));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.MIN': {
+          if (args.length !== 2) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.min' command");
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          try {
+            return RESPSerializer.encodeBulkString(TCPServer.formatFloat(this.engine.tdigestMin(key)));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.MAX': {
+          if (args.length !== 2) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.max' command");
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          try {
+            return RESPSerializer.encodeBulkString(TCPServer.formatFloat(this.engine.tdigestMax(key)));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.RANK':
+        case 'TDIGEST.REVRANK': {
+          if (args.length < 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(
+              `wrong number of arguments for '${commandName.toLowerCase()}' command`
+            );
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          const values: number[] = [];
+          for (let i = 2; i < args.length; i++) {
+            const val = TCPServer.parseStrictFloat((args[i] as any).value.toString('utf8'));
+            if (val === null) {
+              return RESPSerializer.encodeError('ERR value is not a valid float');
+            }
+            values.push(val);
+          }
+          try {
+            const ranks =
+              commandName === 'TDIGEST.RANK'
+                ? this.engine.tdigestRank(key, values)
+                : this.engine.tdigestRevRank(key, values);
+            return RESPSerializer.encodeArray(ranks);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.BYRANK':
+        case 'TDIGEST.BYREVRANK': {
+          if (args.length < 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(
+              `wrong number of arguments for '${commandName.toLowerCase()}' command`
+            );
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          const ranks: number[] = [];
+          for (let i = 2; i < args.length; i++) {
+            const r = TCPServer.parseStrictInt((args[i] as any).value.toString('utf8'));
+            if (r === null || r < 0) {
+              return RESPSerializer.encodeError('ERR rank needs to be non negative');
+            }
+            ranks.push(r);
+          }
+          try {
+            const vals =
+              commandName === 'TDIGEST.BYRANK'
+                ? this.engine.tdigestByRank(key, ranks)
+                : this.engine.tdigestByRevRank(key, ranks);
+            return RESPSerializer.encodeArray(vals.map(TCPServer.formatFloat));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.TRIMMED_MEAN': {
+          if (args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.trimmed_mean' command");
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          const lowQ = TCPServer.parseStrictFloat((args[2] as any).value.toString('utf8'));
+          const highQ = TCPServer.parseStrictFloat((args[3] as any).value.toString('utf8'));
+          if (lowQ === null || highQ === null || lowQ < 0 || highQ > 1 || lowQ >= highQ) {
+            return RESPSerializer.encodeError(
+              'ERR low_cut_quantile and high_cut_quantile must satisfy 0 <= low < high <= 1'
+            );
+          }
+          try {
+            const mean = this.engine.tdigestTrimmedMean(key, lowQ, highQ);
+            return RESPSerializer.encodeBulkString(TCPServer.formatFloat(mean));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.RESET': {
+          if (args.length !== 2) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.reset' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          try {
+            this.engine.tdigestReset(key);
+            this.lastMutatedKeys = [key];
+            return RESP_CONSTANTS.OK;
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.INFO': {
+          if (args.length !== 2) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.info' command");
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          try {
+            const info = this.engine.tdigestInfo(key);
+            return RESPSerializer.encodeArray([
+              'Compression',
+              info.compression,
+              'Capacity',
+              info.capacity,
+              'Merged nodes',
+              info.mergedNodes,
+              'Unmerged nodes',
+              info.unmergedNodes,
+              'Merged weight',
+              info.mergedWeight,
+              'Unmerged weight',
+              info.unmergedWeight,
+              'Observations',
+              info.observations,
+              'Total compressions',
+              info.totalCompressions,
+              'Memory usage',
+              info.memoryUsage,
+            ]);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TDIGEST.MERGE': {
+          if (args.length < 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.merge' command");
+          }
+          const destKey = (args[1] as any).value.toString('utf8');
+          const numKeys = TCPServer.parseStrictInt((args[2] as any).value.toString('utf8'));
+          if (numKeys === null || numKeys <= 0) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('ERR numkeys must be a positive integer');
+          }
+          if (args.length < 3 + numKeys) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'tdigest.merge' command");
+          }
+          const srcKeys: string[] = [];
+          for (let i = 0; i < numKeys; i++) {
+            srcKeys.push((args[3 + i] as any).value.toString('utf8'));
+          }
+
+          let compression: number | undefined;
+          let override = false;
+          for (let i = 3 + numKeys; i < args.length; i++) {
+            const opt = (args[i] as any).value.toString('utf8').toUpperCase();
+            if (opt === 'COMPRESSION') {
+              if (i + 1 >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR syntax error in TDIGEST.MERGE');
+              }
+              const parsedComp = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+              if (parsedComp === null || parsedComp < 1) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR compression must be a positive integer');
+              }
+              compression = parsedComp;
+            } else if (opt === 'OVERRIDE') {
+              override = true;
+            } else {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR syntax error in TDIGEST.MERGE');
+            }
+          }
+
+          try {
+            this.engine.tdigestMerge(destKey, srcKeys, { compression, override });
+            this.lastMutatedKeys = [destKey];
+            return RESP_CONSTANTS.OK;
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
             return RESPSerializer.encodeError(err.message);
           }
         }
