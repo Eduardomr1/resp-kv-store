@@ -2223,6 +2223,36 @@ export class StorageEngine {
         });
       }
       this.topkIncrBy(key, pairs);
+    } else if (cmd === 'TDIGEST.CREATE' && args.length >= 2) {
+      const key = args[1].toString('utf8');
+      let compression = 100;
+      if (args.length >= 4 && args[2].toString('utf8').toUpperCase() === 'COMPRESSION') {
+        compression = Number(args[3].toString('utf8'));
+      }
+      this.tdigestCreate(key, compression);
+    } else if (cmd === 'TDIGEST.ADD' && args.length >= 3) {
+      const key = args[1].toString('utf8');
+      const values = args.slice(2).map((b) => Number(b.toString('utf8')));
+      this.tdigestAdd(key, values);
+    } else if (cmd === 'TDIGEST.RESET' && args.length === 2) {
+      this.tdigestReset(args[1].toString('utf8'));
+    } else if (cmd === 'TDIGEST.MERGE' && args.length >= 4) {
+      const destKey = args[1].toString('utf8');
+      const numKeys = Number(args[2].toString('utf8'));
+      if (Number.isInteger(numKeys) && numKeys > 0 && args.length >= 3 + numKeys) {
+        const srcKeys = args.slice(3, 3 + numKeys).map((b) => b.toString('utf8'));
+        let compression: number | undefined;
+        let override = false;
+        for (let i = 3 + numKeys; i < args.length; i++) {
+          const opt = args[i].toString('utf8').toUpperCase();
+          if (opt === 'COMPRESSION' && i + 1 < args.length) {
+            compression = Number(args[++i].toString('utf8'));
+          } else if (opt === 'OVERRIDE') {
+            override = true;
+          }
+        }
+        this.tdigestMerge(destKey, srcKeys, { compression, override });
+      }
     } else if (cmd === 'RESTORE' && args.length >= 4) {
       const key = args[1].toString('utf8');
       const ttlMs = Number(args[2].toString('utf8'));
@@ -2297,7 +2327,8 @@ export class StorageEngine {
 
         case 'MBbloom--':
         case 'CMSketch-':
-        case 'Cuckoo---': {
+        case 'Cuckoo---':
+        case 'TDigest--': {
           const dumped = RDBEncoder.dumpValue(entry.data);
           commands.push(['RESTORE', key, '0', dumped, 'REPLACE']);
           break;
@@ -3191,6 +3222,7 @@ export class StorageEngine {
       lfuCounter: LFU_INIT_VAL,
       lfuDecayTime: now,
     });
+    this.logAOF(['TDIGEST.CREATE', key, 'COMPRESSION', compression.toString()]);
     return true;
   }
 
@@ -3204,6 +3236,9 @@ export class StorageEngine {
     }
     entry.updatedAt = Date.now();
     this.recordAccess(entry);
+    if (values.length > 0) {
+      this.logAOF(['TDIGEST.ADD', key, ...values.map((v) => v.toString())]);
+    }
     return true;
   }
 
@@ -3254,6 +3289,7 @@ export class StorageEngine {
     this.trackMemoryEstimate(key, entry.data);
     entry.updatedAt = Date.now();
     this.recordAccess(entry);
+    this.logAOF(['TDIGEST.RESET', key]);
     return true;
   }
 
@@ -3337,6 +3373,7 @@ export class StorageEngine {
         this.expires.delete(destKey);
         this.removeFromExpiringList(destKey);
       }
+      this.logTDigestMergeAOF(destKey, srcKeys, options);
       return true;
     }
 
@@ -3360,6 +3397,22 @@ export class StorageEngine {
     destEntry.data = updatedData;
     destEntry.updatedAt = now;
     this.recordAccess(destEntry);
+    this.logTDigestMergeAOF(destKey, srcKeys, options);
     return true;
+  }
+
+  private logTDigestMergeAOF(
+    destKey: string,
+    srcKeys: string[],
+    options: { compression?: number; override?: boolean }
+  ): void {
+    const aofArgs: string[] = ['TDIGEST.MERGE', destKey, srcKeys.length.toString(), ...srcKeys];
+    if (options.compression !== undefined) {
+      aofArgs.push('COMPRESSION', options.compression.toString());
+    }
+    if (options.override) {
+      aofArgs.push('OVERRIDE');
+    }
+    this.logAOF(aofArgs);
   }
 }
