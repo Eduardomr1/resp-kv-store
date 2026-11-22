@@ -617,6 +617,25 @@ export class ReplicationManager {
           break;
         }
 
+        case 'RESTORE': {
+          if (args.length < 4 || args[1].type !== 'bulk_string' || args[2].type !== 'bulk_string' || args[3].type !== 'bulk_string') {
+            return;
+          }
+          const key = args[1].value.toString('utf8');
+          const ttlMs = parseInt(args[2].value.toString('utf8'), 10);
+          if (isNaN(ttlMs) || ttlMs < 0) return;
+          const payload = args[3].value;
+          let replace = false;
+          let absttl = false;
+          for (let i = 4; i < args.length; i++) {
+            const flag = (args[i] as any).value?.toString('utf8').toUpperCase();
+            if (flag === 'REPLACE') replace = true;
+            else if (flag === 'ABSTTL') absttl = true;
+          }
+          this.engine.restore(key, ttlMs, payload, { replace, absttl });
+          break;
+        }
+
         case 'FLUSHALL':
         case 'FLUSHDB': {
           this.engine.flushall();

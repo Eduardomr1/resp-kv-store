@@ -2,10 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Buffer } from 'node:buffer';
 import type { StorageEngine } from './engine.ts';
-import type { StorageEntry, StorageData, ZSetData } from './types.ts';
+import type { StorageEntry, StorageData } from './types.ts';
 import { SkipList } from './skiplist.ts';
+import { RedisStream } from './stream.ts';
+import { BloomFilter } from './bloom.ts';
+import { CountMinSketch } from './cms.ts';
+import { CuckooFilter } from './cuckoo.ts';
+import { TopK } from './topk.ts';
 import {
   RDB_MAGIC,
+  RDB_VERSION,
   OPCODE_SELECTDB,
   OPCODE_EXPIRETIME_MS,
   OPCODE_EXPIRETIME_SEC,
@@ -17,6 +23,12 @@ import {
   TYPE_SET,
   TYPE_ZSET,
   TYPE_HASH,
+  TYPE_MODULE_2,
+  TYPE_STREAM,
+  RDB_MODULE_BLOOM,
+  RDB_MODULE_CMS,
+  RDB_MODULE_CUCKOO,
+  RDB_MODULE_TOPK,
   RDBError,
   CorruptRDBError,
 } from './rdb_types.ts';
@@ -270,6 +282,201 @@ export function decodeScore(buffer: Buffer, offsetRef: { offset: number }): numb
 }
 
 /**
+ * Encodes any StorageData variant into its RDB type opcode and binary payload.
+ * Uses an exhaustive switch so adding a new StorageData variant without RDB
+ * support fails at compile time rather than silently dropping keys or leaving
+ * orphaned expiration opcodes.
+ */
+export function encodeValue(data: StorageData): { opcode: number; payload: Buffer } {
+  switch (data.type) {
+    case 'string':
+      return {
+        opcode: TYPE_STRING,
+        payload: encodeString(data.value),
+      };
+
+    case 'list': {
+      const chunks: Buffer[] = [encodeLength(data.value.length)];
+      for (const item of data.value) {
+        chunks.push(encodeString(item));
+      }
+      return {
+        opcode: TYPE_LIST,
+        payload: Buffer.concat(chunks),
+      };
+    }
+
+    case 'set': {
+      const chunks: Buffer[] = [encodeLength(data.value.size)];
+      for (const member of data.value) {
+        chunks.push(encodeString(member));
+      }
+      return {
+        opcode: TYPE_SET,
+        payload: Buffer.concat(chunks),
+      };
+    }
+
+    case 'zset': {
+      const range = data.value.getRange(0, -1);
+      const chunks: Buffer[] = [encodeLength(range.length)];
+      for (const item of range) {
+        chunks.push(encodeString(item.member));
+        chunks.push(encodeScore(item.score));
+      }
+      return {
+        opcode: TYPE_ZSET,
+        payload: Buffer.concat(chunks),
+      };
+    }
+
+    case 'hash': {
+      const chunks: Buffer[] = [encodeLength(data.value.size)];
+      for (const [field, val] of data.value.entries()) {
+        chunks.push(encodeString(field));
+        chunks.push(encodeString(val));
+      }
+      return {
+        opcode: TYPE_HASH,
+        payload: Buffer.concat(chunks),
+      };
+    }
+
+    case 'stream':
+      return {
+        opcode: TYPE_STREAM,
+        payload: encodeString(data.value.toBinary()),
+      };
+
+    case 'MBbloom--':
+      return {
+        opcode: TYPE_MODULE_2,
+        payload: Buffer.concat([encodeString(RDB_MODULE_BLOOM), encodeString(data.value.toBinary())]),
+      };
+
+    case 'CMSketch-':
+      return {
+        opcode: TYPE_MODULE_2,
+        payload: Buffer.concat([encodeString(RDB_MODULE_CMS), encodeString(data.value.toBinary())]),
+      };
+
+    case 'Cuckoo---':
+      return {
+        opcode: TYPE_MODULE_2,
+        payload: Buffer.concat([encodeString(RDB_MODULE_CUCKOO), encodeString(data.value.toBinary())]),
+      };
+
+    case 'TopK-':
+      return {
+        opcode: TYPE_MODULE_2,
+        payload: Buffer.concat([encodeString(RDB_MODULE_TOPK), encodeString(data.value.toBinary())]),
+      };
+
+    default: {
+      const _exhaustive: never = data;
+      throw new RDBError(`Unsupported storage data type for RDB encoding: ${String((_exhaustive as any)?.type)}`);
+    }
+  }
+}
+
+/**
+ * Decodes an RDB value payload given its type opcode.
+ * Wraps any malformed stream/module binary payload error into CorruptRDBError.
+ */
+export function decodeValue(
+  opcode: number,
+  buffer: Buffer,
+  offsetRef: { offset: number }
+): StorageData {
+  switch (opcode) {
+    case TYPE_STRING: {
+      const val = decodeString(buffer, offsetRef);
+      return { type: 'string', value: val };
+    }
+
+    case TYPE_LIST: {
+      const len = decodeLength(buffer, offsetRef);
+      const list: Buffer[] = [];
+      for (let i = 0; i < len; i++) {
+        list.push(decodeString(buffer, offsetRef));
+      }
+      return { type: 'list', value: list };
+    }
+
+    case TYPE_SET: {
+      const len = decodeLength(buffer, offsetRef);
+      const set = new Set<string>();
+      for (let i = 0; i < len; i++) {
+        set.add(decodeString(buffer, offsetRef).toString('utf8'));
+      }
+      return { type: 'set', value: set };
+    }
+
+    case TYPE_ZSET: {
+      const len = decodeLength(buffer, offsetRef);
+      const skipList = new SkipList();
+      const memberScores = new Map<string, number>();
+      for (let i = 0; i < len; i++) {
+        const member = decodeString(buffer, offsetRef).toString('utf8');
+        const score = decodeScore(buffer, offsetRef);
+        skipList.insert(member, score);
+        memberScores.set(member, score);
+      }
+      return { type: 'zset', value: skipList, memberScores };
+    }
+
+    case TYPE_HASH: {
+      const len = decodeLength(buffer, offsetRef);
+      const map = new Map<string, Buffer>();
+      for (let i = 0; i < len; i++) {
+        const field = decodeString(buffer, offsetRef).toString('utf8');
+        const val = decodeString(buffer, offsetRef);
+        map.set(field, val);
+      }
+      return { type: 'hash', value: map };
+    }
+
+    case TYPE_STREAM: {
+      const raw = decodeString(buffer, offsetRef);
+      try {
+        return { type: 'stream', value: RedisStream.fromBinary(raw) };
+      } catch (err: any) {
+        throw new CorruptRDBError(`Corrupt RDB stream payload: ${err?.message ?? String(err)}`);
+      }
+    }
+
+    case TYPE_MODULE_2: {
+      const moduleTag = decodeString(buffer, offsetRef).toString('utf8');
+      const raw = decodeString(buffer, offsetRef);
+      try {
+        switch (moduleTag) {
+          case RDB_MODULE_BLOOM:
+            return { type: 'MBbloom--', value: BloomFilter.fromBinary(raw) };
+          case RDB_MODULE_CMS:
+            return { type: 'CMSketch-', value: CountMinSketch.fromBinary(raw) };
+          case RDB_MODULE_CUCKOO:
+            return { type: 'Cuckoo---', value: CuckooFilter.fromBinary(raw) };
+          case RDB_MODULE_TOPK:
+            return { type: 'TopK-', value: TopK.fromBinary(raw) };
+          default:
+            throw new CorruptRDBError(`Unknown RDB module type tag: '${moduleTag}'`);
+        }
+      } catch (err: any) {
+        if (err instanceof CorruptRDBError) throw err;
+        throw new CorruptRDBError(
+          `Corrupt RDB module '${moduleTag}' payload: ${err?.message ?? String(err)}`
+        );
+      }
+    }
+
+    default:
+      throw new CorruptRDBError(
+        `Unknown or unsupported RDB opcode: 0x${opcode.toString(16)} at offset ${offsetRef.offset - 1}`
+      );
+  }
+}
+
+/**
  * RDB Binary Snapshot Persistence Encoder.
  */
 export class RDBEncoder {
@@ -277,7 +484,26 @@ export class RDBEncoder {
   public static encodeString = encodeString;
   public static encodeInteger = encodeInteger;
   public static encodeScore = encodeScore;
+  public static encodeValue = encodeValue;
   public static crc64 = crc64;
+
+  /**
+   * Serializes a single StorageData value into the Redis DUMP/RESTORE binary
+   * wire envelope:
+   *   [1-byte type opcode][value payload][2-byte uint16 LE RDB version][8-byte uint64 LE CRC64]
+   */
+  public static dumpValue(data: StorageData): Buffer {
+    const { opcode, payload } = encodeValue(data);
+    const versionBuf = Buffer.allocUnsafe(2);
+    versionBuf.writeUInt16LE(RDB_VERSION, 0);
+
+    const body = Buffer.concat([Buffer.from([opcode]), payload, versionBuf]);
+    const checksum = crc64(body);
+    const checkBuf = Buffer.allocUnsafe(8);
+    checkBuf.writeBigUInt64LE(checksum, 0);
+
+    return Buffer.concat([body, checkBuf]);
+  }
 
   /**
    * Encodes the current state of StorageEngine into a Redis RDB binary buffer:
@@ -285,9 +511,9 @@ export class RDBEncoder {
    * - Database Selection: SELECTDB 0
    * - Key entries:
    *   - Optional OPCODE_EXPIRETIME_MS + 8-byte uint64 LE timestamp
-   *   - Value type opcode (0x00..0x04)
+   *   - Value type opcode (0x00..0x04, 0x07 Module2, 0x0F Stream)
    *   - Length-prefixed key name
-   *   - Value payload (string, list, set, zset with scores, hash)
+   *   - Value payload (string, list, set, zset, hash, stream, probabilistic modules)
    * - OPCODE_EOF (0xFF)
    * - 8-byte uint64 LE CRC64 checksum
    */
@@ -315,8 +541,10 @@ export class RDBEncoder {
       }
     }
 
-    // 4. Encode each key-value pair
+    // 4. Encode each key-value pair (value encoded first so expire opcodes can never dangle)
     for (const { key, entry } of entries) {
+      const { opcode, payload } = encodeValue(entry.data);
+
       // Expiration timestamp
       if (entry.expiresAt !== null) {
         chunks.push(Buffer.from([OPCODE_EXPIRETIME_MS]));
@@ -325,62 +553,9 @@ export class RDBEncoder {
         chunks.push(expBuf);
       }
 
-      // Value Type Opcode & Key
-      switch (entry.data.type) {
-        case 'string': {
-          chunks.push(Buffer.from([TYPE_STRING]));
-          chunks.push(encodeString(key));
-          chunks.push(encodeString(entry.data.value));
-          break;
-        }
-
-        case 'list': {
-          chunks.push(Buffer.from([TYPE_LIST]));
-          chunks.push(encodeString(key));
-          const list = entry.data.value as Buffer[];
-          chunks.push(encodeLength(list.length));
-          for (const item of list) {
-            chunks.push(encodeString(item));
-          }
-          break;
-        }
-
-        case 'set': {
-          chunks.push(Buffer.from([TYPE_SET]));
-          chunks.push(encodeString(key));
-          const set = entry.data.value as Set<string>;
-          chunks.push(encodeLength(set.size));
-          for (const member of set) {
-            chunks.push(encodeString(member));
-          }
-          break;
-        }
-
-        case 'zset': {
-          chunks.push(Buffer.from([TYPE_ZSET]));
-          chunks.push(encodeString(key));
-          const zdata = entry.data as ZSetData;
-          const range = zdata.value.getRange(0, -1);
-          chunks.push(encodeLength(range.length));
-          for (const item of range) {
-            chunks.push(encodeString(item.member));
-            chunks.push(encodeScore(item.score));
-          }
-          break;
-        }
-
-        case 'hash': {
-          chunks.push(Buffer.from([TYPE_HASH]));
-          chunks.push(encodeString(key));
-          const map = entry.data.value as Map<string, Buffer>;
-          chunks.push(encodeLength(map.size));
-          for (const [field, val] of map.entries()) {
-            chunks.push(encodeString(field));
-            chunks.push(encodeString(val));
-          }
-          break;
-        }
-      }
+      chunks.push(Buffer.from([opcode]));
+      chunks.push(encodeString(key));
+      chunks.push(payload);
     }
 
     // 5. EOF Opcode
@@ -470,6 +645,46 @@ export class RDBDecoder {
   public static decodeString = decodeString;
   public static decodeInteger = decodeInteger;
   public static decodeScore = decodeScore;
+  public static decodeValue = decodeValue;
+
+  /**
+   * Validates and decodes a single Redis DUMP binary payload envelope:
+   *   [1-byte type opcode][value payload][2-byte uint16 LE RDB version][8-byte uint64 LE CRC64]
+   */
+  public static restorePayload(payload: Buffer): StorageData {
+    if (!Buffer.isBuffer(payload) || payload.length < 11) {
+      throw new CorruptRDBError('ERR DUMP payload version or checksum are wrong');
+    }
+
+    const bodyWithVersion = payload.subarray(0, payload.length - 8);
+    const expectedChecksum = payload.readBigUInt64LE(payload.length - 8);
+    const computedChecksum = crc64(bodyWithVersion);
+    if (computedChecksum !== expectedChecksum) {
+      throw new CorruptRDBError('ERR DUMP payload version or checksum are wrong');
+    }
+
+    const rdbVersion = payload.readUInt16LE(payload.length - 10);
+    if (rdbVersion === 0 || rdbVersion > RDB_VERSION) {
+      throw new CorruptRDBError('ERR DUMP payload version or checksum are wrong');
+    }
+
+    const valueSlice = payload.subarray(0, payload.length - 10);
+    const opcode = valueSlice[0]!;
+    const offsetRef = { offset: 1 };
+
+    let data: StorageData;
+    try {
+      data = decodeValue(opcode, valueSlice, offsetRef);
+    } catch {
+      throw new CorruptRDBError('ERR DUMP payload version or checksum are wrong');
+    }
+
+    if (offsetRef.offset !== valueSlice.length) {
+      throw new CorruptRDBError('ERR DUMP payload version or checksum are wrong');
+    }
+
+    return data;
+  }
 
   /**
    * Decodes an RDB binary buffer and reconstructs keys, values, and expiration
@@ -498,9 +713,10 @@ export class RDBDecoder {
     }
 
     // 3. Checksum validation (last 8 bytes uint64 LE)
+    const body = buffer.subarray(0, buffer.length - 8);
     const expectedChecksum = buffer.readBigUInt64LE(buffer.length - 8);
     if (expectedChecksum !== 0n) {
-      const computedChecksum = crc64(buffer.subarray(0, buffer.length - 8));
+      const computedChecksum = crc64(body);
       if (computedChecksum !== expectedChecksum) {
         throw new CorruptRDBError(
           `RDB checksum mismatch: file is corrupt (expected 0x${expectedChecksum.toString(16)}, got 0x${computedChecksum.toString(16)})`
@@ -508,131 +724,80 @@ export class RDBDecoder {
       }
     }
 
-    // 4. Parse stream opcodes
+    // 4. Parse stream opcodes strictly bounded to body (excluding 8-byte CRC64)
     const offsetRef = { offset: 9 };
     let currentExpiresAt: number | null = null;
     let currentDb = 0;
     let eofFound = false;
 
-    while (offsetRef.offset < buffer.length - 8) {
-      const opcode = buffer[offsetRef.offset++];
+    while (offsetRef.offset < body.length) {
+      const opcode = body[offsetRef.offset++];
 
       if (opcode === OPCODE_EOF) {
+        if (currentExpiresAt !== null) {
+          throw new CorruptRDBError('Dangling expiration opcode before OPCODE_EOF');
+        }
         eofFound = true;
         break;
       }
 
       if (opcode === OPCODE_SELECTDB) {
-        currentDb = decodeLength(buffer, offsetRef);
+        currentDb = decodeLength(body, offsetRef);
         continue;
       }
 
       if (opcode === OPCODE_EXPIRETIME_MS) {
-        if (offsetRef.offset + 8 > buffer.length - 8) {
+        if (offsetRef.offset + 8 > body.length) {
           throw new CorruptRDBError('Unexpected EOF reading expiretime ms');
         }
-        const ms = buffer.readBigUInt64LE(offsetRef.offset);
+        const ms = body.readBigUInt64LE(offsetRef.offset);
         offsetRef.offset += 8;
         currentExpiresAt = Number(ms);
         continue;
       }
 
       if (opcode === OPCODE_EXPIRETIME_SEC) {
-        if (offsetRef.offset + 4 > buffer.length - 8) {
+        if (offsetRef.offset + 4 > body.length) {
           throw new CorruptRDBError('Unexpected EOF reading expiretime sec');
         }
-        const sec = buffer.readUInt32LE(offsetRef.offset);
+        const sec = body.readUInt32LE(offsetRef.offset);
         offsetRef.offset += 4;
         currentExpiresAt = Number(sec) * 1000;
         continue;
       }
 
       if (opcode === OPCODE_AUX) {
-        decodeString(buffer, offsetRef); // aux key
-        decodeString(buffer, offsetRef); // aux value
+        decodeString(body, offsetRef); // aux key
+        decodeString(body, offsetRef); // aux value
         continue;
       }
 
       if (opcode === OPCODE_RESIZEDB) {
-        decodeLength(buffer, offsetRef); // db size
-        decodeLength(buffer, offsetRef); // expires size
+        decodeLength(body, offsetRef); // db size
+        decodeLength(body, offsetRef); // expires size
         continue;
       }
 
-      // Reconstruct value types
-      switch (opcode) {
-        case TYPE_STRING: {
-          const key = decodeString(buffer, offsetRef).toString('utf8');
-          const val = decodeString(buffer, offsetRef);
-          RDBDecoder.restoreValue(engine, key, { type: 'string', value: val }, currentExpiresAt);
-          currentExpiresAt = null;
-          break;
-        }
-
-        case TYPE_LIST: {
-          const key = decodeString(buffer, offsetRef).toString('utf8');
-          const len = decodeLength(buffer, offsetRef);
-          const list: Buffer[] = [];
-          for (let i = 0; i < len; i++) {
-            list.push(decodeString(buffer, offsetRef));
-          }
-          RDBDecoder.restoreValue(engine, key, { type: 'list', value: list }, currentExpiresAt);
-          currentExpiresAt = null;
-          break;
-        }
-
-        case TYPE_SET: {
-          const key = decodeString(buffer, offsetRef).toString('utf8');
-          const len = decodeLength(buffer, offsetRef);
-          const set = new Set<string>();
-          for (let i = 0; i < len; i++) {
-            set.add(decodeString(buffer, offsetRef).toString('utf8'));
-          }
-          RDBDecoder.restoreValue(engine, key, { type: 'set', value: set }, currentExpiresAt);
-          currentExpiresAt = null;
-          break;
-        }
-
-        case TYPE_ZSET: {
-          const key = decodeString(buffer, offsetRef).toString('utf8');
-          const len = decodeLength(buffer, offsetRef);
-          const skipList = new SkipList();
-          const memberScores = new Map<string, number>();
-          for (let i = 0; i < len; i++) {
-            const member = decodeString(buffer, offsetRef).toString('utf8');
-            const score = decodeScore(buffer, offsetRef);
-            skipList.insert(member, score);
-            memberScores.set(member, score);
-          }
-          RDBDecoder.restoreValue(
-            engine,
-            key,
-            { type: 'zset', value: skipList, memberScores },
-            currentExpiresAt
-          );
-          currentExpiresAt = null;
-          break;
-        }
-
-        case TYPE_HASH: {
-          const key = decodeString(buffer, offsetRef).toString('utf8');
-          const len = decodeLength(buffer, offsetRef);
-          const map = new Map<string, Buffer>();
-          for (let i = 0; i < len; i++) {
-            const field = decodeString(buffer, offsetRef).toString('utf8');
-            const val = decodeString(buffer, offsetRef);
-            map.set(field, val);
-          }
-          RDBDecoder.restoreValue(engine, key, { type: 'hash', value: map }, currentExpiresAt);
-          currentExpiresAt = null;
-          break;
-        }
-
-        default:
-          throw new CorruptRDBError(
-            `Unknown or unsupported RDB opcode: 0x${opcode.toString(16)} at offset ${offsetRef.offset - 1}`
-          );
+      // Value opcodes: decode key + value payload
+      if (
+        opcode === TYPE_STRING ||
+        opcode === TYPE_LIST ||
+        opcode === TYPE_SET ||
+        opcode === TYPE_ZSET ||
+        opcode === TYPE_HASH ||
+        opcode === TYPE_STREAM ||
+        opcode === TYPE_MODULE_2
+      ) {
+        const key = decodeString(body, offsetRef).toString('utf8');
+        const data = decodeValue(opcode, body, offsetRef);
+        RDBDecoder.restoreValue(engine, key, data, currentExpiresAt);
+        currentExpiresAt = null;
+        continue;
       }
+
+      throw new CorruptRDBError(
+        `Unknown or unsupported RDB opcode: 0x${opcode.toString(16)} at offset ${offsetRef.offset - 1}`
+      );
     }
 
     if (!eofFound) {
@@ -640,13 +805,14 @@ export class RDBDecoder {
     }
 
     // Verify EOF position directly precedes the 8-byte checksum
-    if (offsetRef.offset !== buffer.length - 8) {
+    if (offsetRef.offset !== body.length) {
       throw new CorruptRDBError('Unexpected extra bytes between EOF and checksum');
     }
   }
 
   /**
    * Helper to restore data structure into storage engine.
+   * Discards keys whose expiration timestamp has already elapsed.
    */
   private static restoreValue(
     engine: StorageEngine,
@@ -654,6 +820,10 @@ export class RDBDecoder {
     data: StorageData,
     expiresAt: number | null
   ): void {
+    if (expiresAt !== null && expiresAt <= Date.now()) {
+      return;
+    }
+
     if (typeof (engine as any).restoreEntry === 'function') {
       (engine as any).restoreEntry(key, data, expiresAt);
     } else {
@@ -680,6 +850,8 @@ export class RDBDecoder {
           }
           break;
         }
+        default:
+          throw new RDBError(`Custom engine missing restoreEntry() for type '${data.type}'`);
       }
       if (expiresAt !== null) {
         engine.pexpire(key, Math.max(1, expiresAt - Date.now()));

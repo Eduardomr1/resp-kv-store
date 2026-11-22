@@ -4,7 +4,7 @@ import { RESPParser, ProtocolError } from './resp/parser.ts';
 import { RESPSerializer, RESP_CONSTANTS } from './resp/serializer.ts';
 import type { RESPValue } from './resp/types.ts';
 import { StorageEngine } from './storage/engine.ts';
-import { WrongTypeError, type SetOptions, type GetExOptions } from './storage/types.ts';
+import { WrongTypeError, type SetOptions, type GetExOptions, type RestoreOptions } from './storage/types.ts';
 import type { StreamEntry } from './storage/stream.ts';
 import { OOMError, type EvictionPolicy } from './eviction/types.ts';
 import { RDBEncoder } from './storage/rdb.ts';
@@ -205,7 +205,8 @@ export class TCPServer {
     'FLUSHALL', 'FLUSHDB', 'XADD', 'SETBIT', 'BITOP', 'PFADD', 'PFMERGE',
     'BF.RESERVE', 'BF.ADD', 'BF.MADD', 'CMS.INITBYDIM', 'CMS.INITBYPROB', 'CMS.INCRBY', 'CMS.MERGE',
     'CF.RESERVE', 'CF.ADD', 'CF.ADDNX', 'CF.INSERT', 'CF.DEL',
-    'TOPK.RESERVE', 'TOPK.ADD', 'TOPK.INCRBY'
+    'TOPK.RESERVE', 'TOPK.ADD', 'TOPK.INCRBY',
+    'RESTORE'
   ]);
 
   private static parseStrictInt(raw: string): number | null {
@@ -2420,6 +2421,54 @@ export class TCPServer {
             console.error('[BGSAVE Error]', err)
           );
           return RESPSerializer.encodeSimpleString('Background saving started');
+        }
+
+        case 'DUMP': {
+          this.lastCommandMutated = false;
+          if (args.length !== 2 || args[1].type !== 'bulk_string') {
+            return RESPSerializer.encodeError("wrong number of arguments for 'dump' command");
+          }
+          const key = args[1].value.toString('utf8');
+          const payload = this.engine.dump(key);
+          return RESPSerializer.encodeBulkString(payload);
+        }
+
+        case 'RESTORE': {
+          if (args.length < 4 || args[1].type !== 'bulk_string' || args[2].type !== 'bulk_string' || args[3].type !== 'bulk_string') {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'restore' command");
+          }
+          const key = args[1].value.toString('utf8');
+          const ttlMs = TCPServer.parseStrictInt(args[2].value.toString('utf8'));
+          if (ttlMs === null || ttlMs < 0) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('ERR Invalid TTL value, must be >= 0');
+          }
+          const payload = args[3].value;
+          const opts: RestoreOptions = {};
+          for (let i = 4; i < args.length; i++) {
+            const flag = (args[i] as any).value?.toString('utf8').toUpperCase();
+            if (flag === 'REPLACE') {
+              opts.replace = true;
+            } else if (flag === 'ABSTTL') {
+              opts.absttl = true;
+            } else {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('syntax error');
+            }
+          }
+
+          try {
+            this.engine.restore(key, ttlMs, payload, opts);
+            return RESP_CONSTANTS.OK;
+          } catch (err: any) {
+            if (err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            if (typeof err?.message === 'string' && err.message.startsWith('BUSYKEY')) {
+              return RESPSerializer.encodeError(err.message, 'BUSYKEY');
+            }
+            return RESPSerializer.encodeError(err?.message ?? 'ERR DUMP payload version or checksum are wrong');
+          }
         }
 
         case 'INFO': {

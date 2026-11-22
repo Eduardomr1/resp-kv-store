@@ -107,6 +107,11 @@ export interface GetExOptions {
   persist?: boolean; // Remove existing TTL
 }
 
+export interface RestoreOptions {
+  replace?: boolean; // Overwrite existing key if present
+  absttl?: boolean;  // Interpret TTL as absolute Unix timestamp in milliseconds
+}
+
 export type FsyncPolicy = 'always' | 'everysec' | 'no';
 
 export interface EngineOptions {

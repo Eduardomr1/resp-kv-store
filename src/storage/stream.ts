@@ -1,8 +1,14 @@
+import { Buffer } from 'node:buffer';
+
 /**
  * Redis Stream Data Structure Implementation
  * Supports monotonic millisecond-sequence ID generation, field-value entries,
- * range slicing (XRANGE, XREVRANGE), and XREAD streaming semantics.
+ * range slicing (XRANGE, XREVRANGE), XREAD streaming semantics, and
+ * deterministic binary snapshot serialization.
  */
+
+const STREAM_BINARY_VERSION = 1;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 export interface StreamId {
   ms: number;
@@ -110,7 +116,10 @@ export class RedisStream {
       if (targetId.ms === 0 && targetId.seq === 0) {
         throw new StreamError('ERR The ID specified in XADD must be greater than 0-0');
       }
-      if (this.entries.length > 0 && RedisStream.compareIds(targetId, this.lastId) <= 0) {
+      if (
+        (this.entries.length > 0 || this.lastId.ms > 0 || this.lastId.seq > 0) &&
+        RedisStream.compareIds(targetId, this.lastId) <= 0
+      ) {
         throw new StreamError('ERR The ID specified in XADD is equal or smaller than the target stream top item');
       }
     }
@@ -244,5 +253,155 @@ export class RedisStream {
     }
 
     return result;
+  }
+
+  /**
+   * Serializes the complete stream state (exact lastId and all binary entries)
+   * into a deterministic versioned binary Buffer for RDB snapshots / DUMP.
+   *
+   * Layout:
+   * - version: uint8 (1)
+   * - lastId.ms: uint64 LE
+   * - lastId.seq: uint64 LE
+   * - entryCount: uint32 LE
+   * - entries[entryCount]:
+   *   - ms: uint64 LE
+   *   - seq: uint64 LE
+   *   - fieldCount: uint32 LE
+   *   - fields[fieldCount]:
+   *     - keyLen: uint32 LE + utf8 bytes
+   *     - valLen: uint32 LE + raw bytes
+   */
+  public toBinary(): Buffer {
+    const chunks: Buffer[] = [];
+    const header = Buffer.allocUnsafe(21);
+    header[0] = STREAM_BINARY_VERSION;
+    header.writeBigUInt64LE(BigInt(this.lastId.ms), 1);
+    header.writeBigUInt64LE(BigInt(this.lastId.seq), 9);
+    header.writeUInt32LE(this.entries.length, 17);
+    chunks.push(header);
+
+    for (const entry of this.entries) {
+      const entryHeader = Buffer.allocUnsafe(20);
+      entryHeader.writeBigUInt64LE(BigInt(entry.ms), 0);
+      entryHeader.writeBigUInt64LE(BigInt(entry.seq), 8);
+      entryHeader.writeUInt32LE(entry.fields.length, 16);
+      chunks.push(entryHeader);
+
+      for (const [fieldKey, fieldVal] of entry.fields) {
+        const keyBuf = Buffer.from(fieldKey, 'utf8');
+        const keyLenBuf = Buffer.allocUnsafe(4);
+        keyLenBuf.writeUInt32LE(keyBuf.length, 0);
+        const valLenBuf = Buffer.allocUnsafe(4);
+        valLenBuf.writeUInt32LE(fieldVal.length, 0);
+        chunks.push(keyLenBuf, keyBuf, valLenBuf, fieldVal);
+      }
+    }
+
+    return Buffer.concat(chunks);
+  }
+
+  /**
+   * Reconstructs a RedisStream from its deterministic binary snapshot.
+   * Enforces strict framing bounds, monotonicity invariants, and no trailing garbage.
+   */
+  public static fromBinary(buf: Buffer): RedisStream {
+    if (!Buffer.isBuffer(buf) || buf.length < 21) {
+      throw new StreamError('Invalid stream binary payload: buffer too short');
+    }
+
+    const version = buf[0];
+    if (version !== STREAM_BINARY_VERSION) {
+      throw new StreamError(`Unsupported stream binary version: ${version}`);
+    }
+
+    const lastMsBig = buf.readBigUInt64LE(1);
+    const lastSeqBig = buf.readBigUInt64LE(9);
+    if (lastMsBig > MAX_SAFE_BIGINT || lastSeqBig > MAX_SAFE_BIGINT) {
+      throw new StreamError('Invalid stream binary payload: lastId out of safe integer range');
+    }
+
+    const lastId: StreamId = { ms: Number(lastMsBig), seq: Number(lastSeqBig) };
+    const entryCount = buf.readUInt32LE(17);
+
+    let offset = 21;
+    // Each entry requires at least 20 bytes (ms + seq + fieldCount)
+    if (BigInt(buf.length - offset) < BigInt(entryCount) * 20n) {
+      throw new StreamError('Invalid stream binary payload: truncated entry table');
+    }
+
+    const stream = new RedisStream();
+    let prevId: StreamId | null = null;
+
+    for (let i = 0; i < entryCount; i++) {
+      if (offset + 20 > buf.length) {
+        throw new StreamError('Invalid stream binary payload: unexpected EOF reading entry header');
+      }
+      const msBig = buf.readBigUInt64LE(offset);
+      const seqBig = buf.readBigUInt64LE(offset + 8);
+      const fieldCount = buf.readUInt32LE(offset + 16);
+      offset += 20;
+
+      if (msBig > MAX_SAFE_BIGINT || seqBig > MAX_SAFE_BIGINT) {
+        throw new StreamError('Invalid stream binary payload: entry ID out of safe integer range');
+      }
+
+      const curId: StreamId = { ms: Number(msBig), seq: Number(seqBig) };
+      if (curId.ms === 0 && curId.seq === 0) {
+        throw new StreamError('Invalid stream binary payload: entry ID must be greater than 0-0');
+      }
+      if (prevId !== null && RedisStream.compareIds(curId, prevId) <= 0) {
+        throw new StreamError('Invalid stream binary payload: entry IDs are not strictly monotonic');
+      }
+      if (RedisStream.compareIds(curId, lastId) > 0) {
+        throw new StreamError('Invalid stream binary payload: entry ID exceeds stream lastId');
+      }
+      prevId = curId;
+
+      if (BigInt(buf.length - offset) < BigInt(fieldCount) * 8n) {
+        throw new StreamError('Invalid stream binary payload: truncated entry fields');
+      }
+
+      const fields: [string, Buffer][] = [];
+      for (let f = 0; f < fieldCount; f++) {
+        if (offset + 4 > buf.length) {
+          throw new StreamError('Invalid stream binary payload: unexpected EOF reading field key length');
+        }
+        const keyLen = buf.readUInt32LE(offset);
+        offset += 4;
+        if (offset + keyLen > buf.length) {
+          throw new StreamError('Invalid stream binary payload: unexpected EOF reading field key');
+        }
+        const fieldKey = buf.toString('utf8', offset, offset + keyLen);
+        offset += keyLen;
+
+        if (offset + 4 > buf.length) {
+          throw new StreamError('Invalid stream binary payload: unexpected EOF reading field value length');
+        }
+        const valLen = buf.readUInt32LE(offset);
+        offset += 4;
+        if (offset + valLen > buf.length) {
+          throw new StreamError('Invalid stream binary payload: unexpected EOF reading field value');
+        }
+        const fieldVal = Buffer.from(buf.subarray(offset, offset + valLen));
+        offset += valLen;
+
+        fields.push([fieldKey, fieldVal]);
+      }
+
+      stream.entries.push({
+        id: RedisStream.formatId(curId),
+        ms: curId.ms,
+        seq: curId.seq,
+        fields,
+      });
+    }
+
+    if (offset !== buf.length) {
+      throw new StreamError('Invalid stream binary payload: unexpected trailing bytes');
+    }
+
+    stream.lastId = lastId;
+    return stream;
   }
 }

@@ -1,3 +1,5 @@
+import { Buffer } from 'node:buffer';
+
 /**
  * Cuckoo Filter (CF) Probabilistic Data Structure
  *
@@ -11,6 +13,9 @@
  *   satisfies (i2 ^ hash(fingerprint)) & (m - 1) = i1.
  * - Supports deletion: CF.DEL decrements/clears matching fingerprint.
  */
+
+const CUCKOO_BINARY_VERSION = 1;
+const CUCKOO_HEADER_BYTES = 33;
 
 export interface CuckooFilterOptions {
   capacity?: number;
@@ -250,5 +255,86 @@ export class CuckooFilter {
       }
     }
     return false;
+  }
+
+  /**
+   * Serializes the exact CuckooFilter parameters, counters, and 16-bit bucket
+   * fingerprint table into a portable little-endian binary Buffer.
+   */
+  public toBinary(): Buffer {
+    const out = Buffer.allocUnsafe(CUCKOO_HEADER_BYTES + this.table.length * 2);
+    out[0] = CUCKOO_BINARY_VERSION;
+    out.writeUInt32LE(this.capacity, 1);
+    out.writeUInt32LE(this.bucketSize, 5);
+    out.writeUInt32LE(this.maxIterations, 9);
+    out.writeUInt32LE(this.expansion, 13);
+    out.writeUInt32LE(this.numBuckets, 17);
+    out.writeUInt32LE(this.insertedCount, 21);
+    out.writeUInt32LE(this.deletedCount, 25);
+    out.writeUInt32LE(this.currentCount, 29);
+
+    let offset = CUCKOO_HEADER_BYTES;
+    for (let i = 0; i < this.table.length; i++) {
+      out.writeUInt16LE(this.table[i]!, offset);
+      offset += 2;
+    }
+    return out;
+  }
+
+  /**
+   * Restores a CuckooFilter bit-for-bit from a binary snapshot after verifying
+   * structural and counter invariants prior to table allocation.
+   */
+  public static fromBinary(buf: Buffer): CuckooFilter {
+    if (!Buffer.isBuffer(buf) || buf.length < CUCKOO_HEADER_BYTES) {
+      throw new Error('Invalid CuckooFilter binary payload: buffer too short');
+    }
+
+    const version = buf[0];
+    if (version !== CUCKOO_BINARY_VERSION) {
+      throw new Error(`Unsupported CuckooFilter binary version: ${version}`);
+    }
+
+    const capacity = buf.readUInt32LE(1);
+    const bucketSize = buf.readUInt32LE(5);
+    const maxIterations = buf.readUInt32LE(9);
+    const expansion = buf.readUInt32LE(13);
+    const numBuckets = buf.readUInt32LE(17);
+    const insertedCount = buf.readUInt32LE(21);
+    const deletedCount = buf.readUInt32LE(25);
+    const currentCount = buf.readUInt32LE(29);
+
+    if (capacity === 0 || bucketSize === 0 || maxIterations === 0 || expansion === 0) {
+      throw new Error('Invalid CuckooFilter binary payload: parameters must be positive');
+    }
+    if (numBuckets < 4 || (numBuckets & (numBuckets - 1)) !== 0) {
+      throw new Error('Invalid CuckooFilter binary payload: numBuckets must be a power of 2 >= 4');
+    }
+    if (insertedCount < deletedCount || currentCount !== insertedCount - deletedCount) {
+      throw new Error('Invalid CuckooFilter binary payload: inconsistent item counters');
+    }
+
+    // Validate derived bucket count and exact payload byte length before allocation
+    if (nextPowerOf2(Math.ceil(capacity / bucketSize)) !== numBuckets) {
+      throw new Error('Invalid CuckooFilter binary payload: derived bucket count mismatch');
+    }
+
+    const expectedPayloadBytes = BigInt(numBuckets) * BigInt(bucketSize) * 2n;
+    if (BigInt(buf.length - CUCKOO_HEADER_BYTES) !== expectedPayloadBytes) {
+      throw new Error('Invalid CuckooFilter binary payload: fingerprint table size mismatch');
+    }
+
+    const filter = new CuckooFilter(capacity, bucketSize, maxIterations, expansion);
+
+    let offset = CUCKOO_HEADER_BYTES;
+    for (let i = 0; i < filter.table.length; i++) {
+      filter.table[i] = buf.readUInt16LE(offset);
+      offset += 2;
+    }
+
+    filter.insertedCount = insertedCount;
+    filter.deletedCount = deletedCount;
+    filter.currentCount = currentCount;
+    return filter;
   }
 }

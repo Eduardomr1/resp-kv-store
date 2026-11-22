@@ -1,3 +1,5 @@
+import { Buffer } from 'node:buffer';
+
 /**
  * Top-K Heavy Hitters (HeavyKeeper) Probabilistic Data Structure
  *
@@ -12,6 +14,10 @@
  * - Bounded Min-Heap of capacity `k` with O(1) membership index (`Map<string, number>`)
  *   for O(log k) heap maintenance and O(1) TOPK.QUERY checks
  */
+
+const TOPK_BINARY_VERSION = 1;
+const TOPK_HEADER_BYTES = 25;
+const TOPK_MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 export interface TopKOptions {
   k: number;
@@ -337,5 +343,128 @@ export class TopK {
     this.heap[j] = a;
     this.heapIndex.set(b.item, i);
     this.heapIndex.set(a.item, j);
+  }
+
+  /**
+   * Serializes exact HeavyKeeper matrix (fingerprints + counts) and the bounded
+   * Min-Heap state into a portable little-endian binary Buffer.
+   */
+  public toBinary(): Buffer {
+    const totalCells = this.depth * this.width;
+    const chunks: Buffer[] = [];
+
+    const header = Buffer.allocUnsafe(TOPK_HEADER_BYTES + totalCells * 8);
+    header[0] = TOPK_BINARY_VERSION;
+    header.writeUInt32LE(this.k, 1);
+    header.writeUInt32LE(this.width, 5);
+    header.writeUInt32LE(this.depth, 9);
+    header.writeDoubleLE(this.decay, 13);
+    header.writeUInt32LE(this.heap.length, 21);
+
+    let offset = TOPK_HEADER_BYTES;
+    for (let i = 0; i < totalCells; i++) {
+      header.writeUInt32LE(this.fingerprints[i]!, offset);
+      offset += 4;
+    }
+    for (let i = 0; i < totalCells; i++) {
+      header.writeUInt32LE(this.counts[i]!, offset);
+      offset += 4;
+    }
+    chunks.push(header);
+
+    for (const node of this.heap) {
+      const itemBuf = Buffer.from(node.item, 'utf8');
+      const entryBuf = Buffer.allocUnsafe(4 + itemBuf.length + 8);
+      entryBuf.writeUInt32LE(itemBuf.length, 0);
+      itemBuf.copy(entryBuf, 4);
+      entryBuf.writeBigUInt64LE(BigInt(node.count), 4 + itemBuf.length);
+      chunks.push(entryBuf);
+    }
+
+    return Buffer.concat(chunks);
+  }
+
+  /**
+   * Reconstructs a TopK instance bit-for-bit from a binary snapshot, rebuilding
+   * and verifying both the Min-Heap ordering invariant and O(1) heapIndex map.
+   */
+  public static fromBinary(buf: Buffer): TopK {
+    if (!Buffer.isBuffer(buf) || buf.length < TOPK_HEADER_BYTES) {
+      throw new Error('Invalid TopK binary payload: buffer too short');
+    }
+
+    const version = buf[0];
+    if (version !== TOPK_BINARY_VERSION) {
+      throw new Error(`Unsupported TopK binary version: ${version}`);
+    }
+
+    const k = buf.readUInt32LE(1);
+    const width = buf.readUInt32LE(5);
+    const depth = buf.readUInt32LE(9);
+    const decay = buf.readDoubleLE(13);
+    const heapLen = buf.readUInt32LE(21);
+
+    if (k === 0 || width === 0 || depth === 0) {
+      throw new Error('Invalid TopK binary payload: k, width, and depth must be positive');
+    }
+    if (!Number.isFinite(decay) || decay <= 0 || decay > 1) {
+      throw new Error('Invalid TopK binary payload: decay must be in (0, 1]');
+    }
+    if (heapLen > k) {
+      throw new Error('Invalid TopK binary payload: heap size exceeds k');
+    }
+
+    const totalCellsBig = BigInt(width) * BigInt(depth);
+    const minRequired = totalCellsBig * 8n + BigInt(heapLen) * 12n;
+    if (BigInt(buf.length - TOPK_HEADER_BYTES) < minRequired) {
+      throw new Error('Invalid TopK binary payload: truncated HeavyKeeper matrix or heap');
+    }
+
+    const topk = new TopK(k, width, depth, decay);
+    const totalCells = Number(totalCellsBig);
+    let offset = TOPK_HEADER_BYTES;
+
+    for (let i = 0; i < totalCells; i++) {
+      topk.fingerprints[i] = buf.readUInt32LE(offset);
+      offset += 4;
+    }
+    for (let i = 0; i < totalCells; i++) {
+      topk.counts[i] = buf.readUInt32LE(offset);
+      offset += 4;
+    }
+
+    for (let i = 0; i < heapLen; i++) {
+      if (offset + 4 > buf.length) {
+        throw new Error('Invalid TopK binary payload: unexpected EOF reading heap item length');
+      }
+      const itemLen = buf.readUInt32LE(offset);
+      offset += 4;
+      if (offset + itemLen + 8 > buf.length) {
+        throw new Error('Invalid TopK binary payload: unexpected EOF reading heap entry');
+      }
+      const item = buf.toString('utf8', offset, offset + itemLen);
+      offset += itemLen;
+      const countBig = buf.readBigUInt64LE(offset);
+      offset += 8;
+      if (countBig > TOPK_MAX_SAFE_BIGINT) {
+        throw new Error('Invalid TopK binary payload: heap count out of safe integer range');
+      }
+      if (topk.heapIndex.has(item)) {
+        throw new Error('Invalid TopK binary payload: duplicate item in heap');
+      }
+      topk.heap.push({ item, count: Number(countBig) });
+      topk.heapIndex.set(item, i);
+    }
+
+    if (offset !== buf.length) {
+      throw new Error('Invalid TopK binary payload: unexpected trailing bytes');
+    }
+
+    // Bottom-up heapify guarantees strict Min-Heap invariant and consistent heapIndex
+    for (let i = (topk.heap.length >> 1) - 1; i >= 0; i--) {
+      topk.siftDown(i);
+    }
+
+    return topk;
   }
 }

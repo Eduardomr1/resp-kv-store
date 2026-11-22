@@ -1,3 +1,5 @@
+import { Buffer } from 'node:buffer';
+
 /**
  * Bloom Filter Probabilistic Data Structure.
  *
@@ -7,6 +9,9 @@
  *
  * Guaranteed zero false negatives, configurable false positive error rate (default 0.01 = 1%).
  */
+
+const BLOOM_BINARY_VERSION = 1;
+const BLOOM_HEADER_BYTES = 37;
 
 export interface BloomFilterOptions {
   errorRate?: number;
@@ -89,6 +94,78 @@ export class BloomFilter {
 
   public get byteSize(): number {
     return this.bits.byteLength;
+  }
+
+  /**
+   * Serializes the exact BloomFilter parameters, item count, and packed bitset
+   * into a versioned little-endian binary Buffer.
+   */
+  public toBinary(): Buffer {
+    const out = Buffer.allocUnsafe(BLOOM_HEADER_BYTES + this.bits.byteLength);
+    out[0] = BLOOM_BINARY_VERSION;
+    out.writeUInt32LE(this.capacity, 1);
+    out.writeDoubleLE(this.errorRate, 5);
+    out.writeDoubleLE(this.expansion, 13);
+    out.writeUInt32LE(this.bitSize, 21);
+    out.writeUInt32LE(this.numHashes, 25);
+    out.writeUInt32LE(this.itemsCount, 29);
+    out.writeUInt32LE(this.bits.byteLength, 33);
+    out.set(this.bits, BLOOM_HEADER_BYTES);
+    return out;
+  }
+
+  /**
+   * Restores a BloomFilter bit-for-bit from a binary snapshot.
+   */
+  public static fromBinary(buf: Buffer): BloomFilter {
+    if (!Buffer.isBuffer(buf) || buf.length < BLOOM_HEADER_BYTES) {
+      throw new Error('Invalid BloomFilter binary payload: buffer too short');
+    }
+
+    const version = buf[0];
+    if (version !== BLOOM_BINARY_VERSION) {
+      throw new Error(`Unsupported BloomFilter binary version: ${version}`);
+    }
+
+    const capacity = buf.readUInt32LE(1);
+    const errorRate = buf.readDoubleLE(5);
+    const expansion = buf.readDoubleLE(13);
+    const bitSize = buf.readUInt32LE(21);
+    const numHashes = buf.readUInt32LE(25);
+    const itemsCount = buf.readUInt32LE(29);
+    const bitsByteLen = buf.readUInt32LE(33);
+
+    if (capacity === 0 || !Number.isFinite(errorRate) || errorRate <= 0 || errorRate >= 1) {
+      throw new Error('Invalid BloomFilter binary payload: invalid capacity or errorRate');
+    }
+    if (!Number.isFinite(expansion) || expansion <= 0) {
+      throw new Error('Invalid BloomFilter binary payload: invalid expansion');
+    }
+
+    // Verify derived sizing before allocating bitset buffer to guard against crafted headers
+    const derivedBitSize = Math.max(
+      64,
+      Math.ceil(-((capacity * Math.log(errorRate)) / (Math.LN2 * Math.LN2)))
+    );
+    const derivedNumHashes = Math.max(
+      1,
+      Math.min(30, Math.ceil((derivedBitSize / capacity) * Math.LN2))
+    );
+    const derivedByteLen = Math.ceil(derivedBitSize / 8);
+
+    if (
+      derivedBitSize !== bitSize ||
+      derivedNumHashes !== numHashes ||
+      derivedByteLen !== bitsByteLen ||
+      buf.length !== BLOOM_HEADER_BYTES + bitsByteLen
+    ) {
+      throw new Error('Invalid BloomFilter binary payload: bitset length or derived parameters mismatch');
+    }
+
+    const filter = new BloomFilter(capacity, errorRate, expansion);
+    filter.bits.set(buf.subarray(BLOOM_HEADER_BYTES, BLOOM_HEADER_BYTES + bitsByteLen));
+    filter.itemsCount = itemsCount;
+    return filter;
   }
 
   private hashPair(str: string): [number, number] {

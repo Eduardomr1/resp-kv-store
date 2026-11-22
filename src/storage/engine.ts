@@ -19,12 +19,14 @@ import { BloomFilter } from './bloom.ts';
 import { CountMinSketch, type CMSInfo } from './cms.ts';
 import { CuckooFilter, type CuckooInfo } from './cuckoo.ts';
 import { TopK, type TopKInfo, type TopKListEntry } from './topk.ts';
+import { RDBEncoder, RDBDecoder } from './rdb.ts';
 import {
   type StorageEntry,
   type StorageData,
   type RedisDataType,
   type SetOptions,
   type GetExOptions,
+  type RestoreOptions,
   type EngineOptions,
   type StorageStats,
   WrongTypeError,
@@ -2220,6 +2222,17 @@ export class StorageEngine {
         });
       }
       this.topkIncrBy(key, pairs);
+    } else if (cmd === 'RESTORE' && args.length >= 4) {
+      const key = args[1].toString('utf8');
+      const ttlMs = Number(args[2].toString('utf8'));
+      const payload = args[3];
+      const opts: RestoreOptions = {};
+      for (let i = 4; i < args.length; i++) {
+        const flag = args[i].toString('utf8').toUpperCase();
+        if (flag === 'REPLACE') opts.replace = true;
+        else if (flag === 'ABSTTL') opts.absttl = true;
+      }
+      this.restore(key, ttlMs, payload, opts);
     } else if (cmd === 'FLUSHALL') {
       this.flushall();
     }
@@ -2281,6 +2294,14 @@ export class StorageEngine {
           break;
         }
 
+        case 'MBbloom--':
+        case 'CMSketch-':
+        case 'Cuckoo---': {
+          const dumped = RDBEncoder.dumpValue(entry.data);
+          commands.push(['RESTORE', key, '0', dumped, 'REPLACE']);
+          break;
+        }
+
         case 'TopK-': {
           const topk = entry.data.value as TopK;
           const info = topk.info();
@@ -2331,6 +2352,101 @@ export class StorageEngine {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) return undefined;
     return entry;
+  }
+
+  /**
+   * Serializes a key's value (any of the 10 supported Redis/probabilistic data types)
+   * into the Redis RDB DUMP binary wire format with RDB version + CRC64 checksum.
+   * Returns null if key does not exist or has expired.
+   */
+  public dump(key: string): Buffer | null {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      this.statsCounters.misses++;
+      return null;
+    }
+
+    this.statsCounters.hits++;
+    this.recordAccess(entry);
+    return RDBEncoder.dumpValue(entry.data);
+  }
+
+  /**
+   * Restores a key from a Redis DUMP binary payload with CRC64 & version validation,
+   * optional TTL (relative ms or ABSTTL absolute epoch ms), REPLACE semantics,
+   * memory-governor enforcement, and binary-safe AOF durability.
+   */
+  public restore(
+    key: string,
+    ttlMs: number,
+    payload: Buffer,
+    options: RestoreOptions = {}
+  ): void {
+    if (!Number.isInteger(ttlMs) || ttlMs < 0) {
+      throw new Error('ERR Invalid TTL value, must be >= 0');
+    }
+
+    const existing = this.store.get(key);
+    const isExisted = existing !== undefined && !this.isExpired(key, existing);
+
+    if (isExisted && !options.replace) {
+      throw new Error('BUSYKEY Target key name already exists.');
+    }
+
+    // Validate and decode payload before mutating any storage state
+    const data = RDBDecoder.restorePayload(payload);
+    const now = Date.now();
+    const expiresAt: number | null =
+      ttlMs === 0 ? null : options.absttl ? ttlMs : now + ttlMs;
+
+    if (expiresAt !== null && expiresAt <= now) {
+      if (isExisted) {
+        this.deleteInternal(key, true);
+        this.logAOF(['DEL', key]);
+      }
+      return;
+    }
+
+    if (isExisted && existing) {
+      this.reclaimMemoryEstimate(key, existing.data);
+    }
+
+    this.trackMemoryEstimate(key, data);
+
+    try {
+      this.memoryGovernor.evictIfNeeded();
+    } catch (err) {
+      this.reclaimMemoryEstimate(key, data);
+      if (isExisted && existing) {
+        this.trackMemoryEstimate(key, existing.data);
+      }
+      throw err;
+    }
+
+    const entry: StorageEntry = {
+      data,
+      expiresAt,
+      createdAt: isExisted && existing ? existing.createdAt : now,
+      updatedAt: now,
+      lastAccessTime: now,
+      lfuCounter: isExisted && existing?.lfuCounter !== undefined ? existing.lfuCounter : LFU_INIT_VAL,
+      lfuDecayTime: isExisted && existing?.lfuDecayTime !== undefined ? existing.lfuDecayTime : now,
+    };
+
+    this.store.set(key, entry);
+
+    if (expiresAt !== null) {
+      this.addToExpiringList(key, expiresAt);
+    } else if (this.expires.has(key)) {
+      this.expires.delete(key);
+      this.removeFromExpiringList(key);
+    }
+
+    if (expiresAt !== null) {
+      this.logAOF(['RESTORE', key, expiresAt.toString(), payload, 'REPLACE', 'ABSTTL']);
+    } else {
+      this.logAOF(['RESTORE', key, '0', payload, 'REPLACE']);
+    }
   }
 
   /**

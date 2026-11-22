@@ -1,3 +1,5 @@
+import { Buffer } from 'node:buffer';
+
 /**
  * Count-Min Sketch (CMS) Probabilistic Frequency Estimator
  *
@@ -9,6 +11,10 @@
  * - Overestimation error bounded by (e / width) * totalCount with probability >= (1 - delta)
  *   where delta = e^(-depth) or (1/2)^depth.
  */
+
+const CMS_BINARY_VERSION = 1;
+const CMS_HEADER_BYTES = 17;
+const CMS_MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 export interface CMSInfo {
   width: number;
@@ -197,5 +203,64 @@ export class CountMinSketch {
    */
   public get byteSize(): number {
     return this.table.byteLength;
+  }
+
+  /**
+   * Serializes CountMinSketch dimensions, totalCount, and every 32-bit counter cell
+   * in portable little-endian binary format.
+   */
+  public toBinary(): Buffer {
+    const out = Buffer.allocUnsafe(CMS_HEADER_BYTES + this.table.length * 4);
+    out[0] = CMS_BINARY_VERSION;
+    out.writeUInt32LE(this.width, 1);
+    out.writeUInt32LE(this.depth, 5);
+    out.writeBigUInt64LE(BigInt(this.totalCount), 9);
+
+    let offset = CMS_HEADER_BYTES;
+    for (let i = 0; i < this.table.length; i++) {
+      out.writeUInt32LE(this.table[i]!, offset);
+      offset += 4;
+    }
+    return out;
+  }
+
+  /**
+   * Restores a CountMinSketch from its binary snapshot after validating bounds
+   * before allocating the internal counter matrix.
+   */
+  public static fromBinary(buf: Buffer): CountMinSketch {
+    if (!Buffer.isBuffer(buf) || buf.length < CMS_HEADER_BYTES) {
+      throw new Error('Invalid CountMinSketch binary payload: buffer too short');
+    }
+
+    const version = buf[0];
+    if (version !== CMS_BINARY_VERSION) {
+      throw new Error(`Unsupported CountMinSketch binary version: ${version}`);
+    }
+
+    const width = buf.readUInt32LE(1);
+    const depth = buf.readUInt32LE(5);
+    const totalCountBig = buf.readBigUInt64LE(9);
+
+    if (width === 0 || depth === 0) {
+      throw new Error('Invalid CountMinSketch binary payload: width and depth must be positive');
+    }
+    if (totalCountBig > CMS_MAX_SAFE_BIGINT) {
+      throw new Error('Invalid CountMinSketch binary payload: totalCount out of safe integer range');
+    }
+
+    const expectedPayloadBytes = BigInt(width) * BigInt(depth) * 4n;
+    if (BigInt(buf.length - CMS_HEADER_BYTES) !== expectedPayloadBytes) {
+      throw new Error('Invalid CountMinSketch binary payload: counter table size mismatch');
+    }
+
+    const sketch = new CountMinSketch(width, depth);
+    let offset = CMS_HEADER_BYTES;
+    for (let i = 0; i < sketch.table.length; i++) {
+      sketch.table[i] = buf.readUInt32LE(offset);
+      offset += 4;
+    }
+    sketch.totalCount = Number(totalCountBig);
+    return sketch;
   }
 }
