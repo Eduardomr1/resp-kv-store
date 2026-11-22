@@ -9,6 +9,7 @@ import { BloomFilter } from './bloom.ts';
 import { CountMinSketch } from './cms.ts';
 import { CuckooFilter } from './cuckoo.ts';
 import { TopK } from './topk.ts';
+import { TDigest } from './tdigest.ts';
 import {
   RDB_MAGIC,
   RDB_VERSION,
@@ -29,6 +30,7 @@ import {
   RDB_MODULE_CMS,
   RDB_MODULE_CUCKOO,
   RDB_MODULE_TOPK,
+  RDB_MODULE_TDIGEST,
   RDBError,
   CorruptRDBError,
 } from './rdb_types.ts';
@@ -372,6 +374,12 @@ export function encodeValue(data: StorageData): { opcode: number; payload: Buffe
         payload: Buffer.concat([encodeString(RDB_MODULE_TOPK), encodeString(data.value.toBinary())]),
       };
 
+    case 'TDigest--':
+      return {
+        opcode: TYPE_MODULE_2,
+        payload: Buffer.concat([encodeString(RDB_MODULE_TDIGEST), encodeString(data.value.toBinary())]),
+      };
+
     default: {
       const _exhaustive: never = data;
       throw new RDBError(`Unsupported storage data type for RDB encoding: ${String((_exhaustive as any)?.type)}`);
@@ -458,6 +466,8 @@ export function decodeValue(
             return { type: 'Cuckoo---', value: CuckooFilter.fromBinary(raw) };
           case RDB_MODULE_TOPK:
             return { type: 'TopK-', value: TopK.fromBinary(raw) };
+          case RDB_MODULE_TDIGEST:
+            return { type: 'TDigest--', value: TDigest.fromBinary(raw) };
           default:
             throw new CorruptRDBError(`Unknown RDB module type tag: '${moduleTag}'`);
         }
