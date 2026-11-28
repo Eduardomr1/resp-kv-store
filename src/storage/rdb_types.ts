@@ -35,6 +35,7 @@ export const RDB_MODULE_CMS = 'CMSketch-';
 export const RDB_MODULE_CUCKOO = 'Cuckoo---';
 export const RDB_MODULE_TOPK = 'TopK-';
 export const RDB_MODULE_TDIGEST = 'TDigest--';
+export const RDB_MODULE_TIMESERIES = 'TSDB-TYPE';
 
 // Standard Length Encoding Types
 export const RDB_6BITLEN = 0;

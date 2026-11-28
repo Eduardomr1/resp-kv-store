@@ -7,8 +7,9 @@ import type { CountMinSketch } from './cms.ts';
 import type { CuckooFilter } from './cuckoo.ts';
 import type { TopK } from './topk.ts';
 import type { TDigest } from './tdigest.ts';
+import type { TimeSeries } from './timeseries.ts';
 
-export type RedisDataType = 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream' | 'MBbloom--' | 'CMSketch-' | 'Cuckoo---' | 'TopK-' | 'TDigest--';
+export type RedisDataType = 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream' | 'MBbloom--' | 'CMSketch-' | 'Cuckoo---' | 'TopK-' | 'TDigest--' | 'TSDB-TYPE';
 
 export class WrongTypeError extends Error {
   constructor() {
@@ -73,6 +74,11 @@ export interface TDigestData {
   value: TDigest;
 }
 
+export interface TimeSeriesData {
+  type: 'TSDB-TYPE';
+  value: TimeSeries;
+}
+
 export type StorageData =
   | StringData
   | HashData
@@ -84,7 +90,8 @@ export type StorageData =
   | CMSData
   | CuckooData
   | TopKData
-  | TDigestData;
+  | TDigestData
+  | TimeSeriesData;
 
 export interface StorageEntry {
   data: StorageData;

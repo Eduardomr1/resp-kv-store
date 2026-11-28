@@ -20,6 +20,20 @@ import { CountMinSketch, type CMSInfo } from './cms.ts';
 import { CuckooFilter, type CuckooInfo } from './cuckoo.ts';
 import { TopK, type TopKInfo, type TopKListEntry } from './topk.ts';
 import { TDigest, type TDigestInfo } from './tdigest.ts';
+import {
+  TimeSeries,
+  parseLabelFilter,
+  parseDuplicatePolicy,
+  type DuplicatePolicy,
+  type LabelFilter,
+  type TimeSeriesOptions,
+  type TimeSeriesAddOptions,
+  type TimeSeriesSample,
+  type TimeSeriesRangeOptions,
+  type TimeSeriesMRangeOptions,
+  type TimeSeriesMRangeEntry,
+  type TimeSeriesInfo,
+} from './timeseries.ts';
 import { RDBEncoder, RDBDecoder } from './rdb.ts';
 import {
   type StorageEntry,
@@ -68,6 +82,10 @@ export class StorageEngine {
   // Dense array of expiring keys for O(1) uniform random sampling
   private expiringKeyList: string[] = [];
   private expiringKeyIndex: Map<string, number> = new Map();
+
+  // Secondary label index for RedisTimeSeries (TSDB-TYPE)
+  private tsLabelIndex: Map<string, Map<string, Set<string>>> = new Map();
+  private tsKeyLabels: Map<string, Map<string, string>> = new Map();
 
   private options: Required<EngineOptions>;
   private activeTimer: NodeJS.Timeout | null = null;
@@ -204,6 +222,9 @@ export class StorageEngine {
     if (!entry) return false;
 
     this.reclaimMemoryEstimate(key, entry.data);
+    if (entry.data.type === 'TSDB-TYPE') {
+      this.unindexTimeSeriesLabels(key);
+    }
     this.store.delete(key);
 
     if (this.expires.has(key)) {
@@ -356,6 +377,9 @@ export class StorageEngine {
     };
 
     this.store.set(key, entry);
+    if (existing && existing.data.type === 'TSDB-TYPE') {
+      this.unindexTimeSeriesLabels(key);
+    }
 
     if (expiresAt !== null) {
       this.addToExpiringList(key, expiresAt);
@@ -2087,6 +2111,7 @@ export class StorageEngine {
     this.expires.clear();
     this.expiringKeyList = [];
     this.expiringKeyIndex.clear();
+    this.clearTimeSeriesLabelIndex();
     this.statsCounters.memoryEstimateBytes = 0;
     this.logAOF(['FLUSHALL']);
   }
@@ -2253,6 +2278,37 @@ export class StorageEngine {
         }
         this.tdigestMerge(destKey, srcKeys, { compression, override });
       }
+    } else if (cmd === 'TS.CREATE' && args.length >= 2) {
+      const key = args[1].toString('utf8');
+      const opts = this.parseTsCreateAofOptions(args, 2);
+      this.tsCreate(key, opts);
+    } else if (cmd === 'TS.ADD' && args.length >= 4) {
+      const key = args[1].toString('utf8');
+      const rawTs = args[2].toString('utf8');
+      const ts: number | '*' = rawTs === '*' ? '*' : Number(rawTs);
+      const val = Number(args[3].toString('utf8'));
+      const opts = this.parseTsAddAofOptions(args, 4);
+      this.tsAdd(key, ts, val, opts);
+    } else if (cmd === 'TS.MADD' && args.length >= 4 && (args.length - 1) % 3 === 0) {
+      const entries: Array<{ key: string; timestamp: number | '*'; value: number }> = [];
+      for (let i = 1; i + 2 < args.length; i += 3) {
+        const rawTs = args[i + 1].toString('utf8');
+        entries.push({
+          key: args[i].toString('utf8'),
+          timestamp: rawTs === '*' ? '*' : Number(rawTs),
+          value: Number(args[i + 2].toString('utf8')),
+        });
+      }
+      this.tsMAdd(entries);
+    } else if ((cmd === 'TS.INCRBY' || cmd === 'TS.DECRBY') && args.length >= 3) {
+      const key = args[1].toString('utf8');
+      const delta = Number(args[2].toString('utf8'));
+      const opts = this.parseTsIncrAofOptions(args, 3);
+      if (cmd === 'TS.INCRBY') {
+        this.tsIncrBy(key, delta, opts);
+      } else {
+        this.tsDecrBy(key, delta, opts);
+      }
     } else if (cmd === 'RESTORE' && args.length >= 4) {
       const key = args[1].toString('utf8');
       const ttlMs = Number(args[2].toString('utf8'));
@@ -2328,7 +2384,8 @@ export class StorageEngine {
         case 'MBbloom--':
         case 'CMSketch-':
         case 'Cuckoo---':
-        case 'TDigest--': {
+        case 'TDigest--':
+        case 'TSDB-TYPE': {
           const dumped = RDBEncoder.dumpValue(entry.data);
           commands.push(['RESTORE', key, '0', dumped, 'REPLACE']);
           break;
@@ -2466,6 +2523,12 @@ export class StorageEngine {
     };
 
     this.store.set(key, entry);
+    if (isExisted && existing && existing.data.type === 'TSDB-TYPE') {
+      this.unindexTimeSeriesLabels(key);
+    }
+    if (data.type === 'TSDB-TYPE') {
+      this.indexTimeSeriesLabels(key, data.value as TimeSeries);
+    }
 
     if (expiresAt !== null) {
       this.addToExpiringList(key, expiresAt);
@@ -2500,6 +2563,12 @@ export class StorageEngine {
     };
 
     this.store.set(key, entry);
+    if (existing && existing.data.type === 'TSDB-TYPE') {
+      this.unindexTimeSeriesLabels(key);
+    }
+    if (data.type === 'TSDB-TYPE') {
+      this.indexTimeSeriesLabels(key, data.value as TimeSeries);
+    }
 
     if (expiresAt !== null) {
       this.addToExpiringList(key, expiresAt);
@@ -2567,6 +2636,8 @@ export class StorageEngine {
         return (data.value as TopK).byteSize;
       case 'TDigest--':
         return (data.value as TDigest).byteSize;
+      case 'TSDB-TYPE':
+        return (data.value as TimeSeries).byteSize;
       default:
         return 0;
     }
@@ -2798,6 +2869,8 @@ export class StorageEngine {
         return 'topk';
       case 'TDigest--':
         return 'tdigest';
+      case 'TSDB-TYPE':
+        return 'timeseries';
       default:
         return 'raw';
     }
@@ -3414,5 +3487,525 @@ export class StorageEngine {
       aofArgs.push('OVERRIDE');
     }
     this.logAOF(aofArgs);
+  }
+
+  // --- RedisTimeSeries (TSDB-TYPE) Methods ---
+
+  private indexTimeSeriesLabels(key: string, ts: TimeSeries): void {
+    this.unindexTimeSeriesLabels(key);
+    const labelsCopy = new Map<string, string>(ts.getLabelsMap());
+    this.tsKeyLabels.set(key, labelsCopy);
+
+    for (const [label, value] of labelsCopy.entries()) {
+      let valueMap = this.tsLabelIndex.get(label);
+      if (!valueMap) {
+        valueMap = new Map();
+        this.tsLabelIndex.set(label, valueMap);
+      }
+      let keySet = valueMap.get(value);
+      if (!keySet) {
+        keySet = new Set();
+        valueMap.set(value, keySet);
+      }
+      keySet.add(key);
+    }
+  }
+
+  private unindexTimeSeriesLabels(key: string): void {
+    const existingLabels = this.tsKeyLabels.get(key);
+    if (!existingLabels) return;
+
+    for (const [label, value] of existingLabels.entries()) {
+      const valueMap = this.tsLabelIndex.get(label);
+      if (!valueMap) continue;
+      const keySet = valueMap.get(value);
+      if (keySet) {
+        keySet.delete(key);
+        if (keySet.size === 0) {
+          valueMap.delete(value);
+        }
+      }
+      if (valueMap.size === 0) {
+        this.tsLabelIndex.delete(label);
+      }
+    }
+    this.tsKeyLabels.delete(key);
+  }
+
+  private clearTimeSeriesLabelIndex(): void {
+    this.tsLabelIndex.clear();
+    this.tsKeyLabels.clear();
+  }
+
+  private getTimeSeriesEntry(key: string): { entry: StorageEntry; ts: TimeSeries } {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      throw new Error('ERR TSDB: the key does not exist');
+    }
+    if (entry.data.type !== 'TSDB-TYPE') {
+      throw new WrongTypeError();
+    }
+    return { entry, ts: entry.data.value as TimeSeries };
+  }
+
+  private createTimeSeriesInternal(key: string, options: TimeSeriesOptions = {}): { entry: StorageEntry; ts: TimeSeries } {
+    const ts = new TimeSeries(options);
+    const data: StorageData = { type: 'TSDB-TYPE', value: ts };
+    this.trackMemoryEstimate(key, data);
+
+    try {
+      this.memoryGovernor.evictIfNeeded();
+    } catch (err) {
+      this.reclaimMemoryEstimate(key, data);
+      throw err;
+    }
+
+    const now = Date.now();
+    const entry: StorageEntry = {
+      data,
+      expiresAt: null,
+      createdAt: now,
+      updatedAt: now,
+      lastAccessTime: now,
+      lfuCounter: LFU_INIT_VAL,
+      lfuDecayTime: now,
+    };
+    this.store.set(key, entry);
+    this.indexTimeSeriesLabels(key, ts);
+    return { entry, ts };
+  }
+
+  private parseTsCreateAofOptions(args: Buffer[], startIdx: number): TimeSeriesOptions {
+    const opts: TimeSeriesOptions = {};
+    for (let i = startIdx; i < args.length; i++) {
+      const token = args[i].toString('utf8').toUpperCase();
+      if (token === 'RETENTION' && i + 1 < args.length) {
+        opts.retentionMs = Number(args[++i].toString('utf8'));
+      } else if (token === 'DUPLICATE_POLICY' && i + 1 < args.length) {
+        opts.duplicatePolicy = parseDuplicatePolicy(args[++i].toString('utf8'));
+      } else if (token === 'LABELS') {
+        const labels: Record<string, string> = {};
+        while (i + 2 < args.length) {
+          const k = args[++i].toString('utf8');
+          const v = args[++i].toString('utf8');
+          labels[k] = v;
+        }
+        opts.labels = labels;
+      }
+    }
+    return opts;
+  }
+
+  private parseTsAddAofOptions(args: Buffer[], startIdx: number): TimeSeriesAddOptions {
+    const opts: TimeSeriesAddOptions = {};
+    for (let i = startIdx; i < args.length; i++) {
+      const token = args[i].toString('utf8').toUpperCase();
+      if (token === 'RETENTION' && i + 1 < args.length) {
+        opts.retentionMs = Number(args[++i].toString('utf8'));
+      } else if (token === 'DUPLICATE_POLICY' && i + 1 < args.length) {
+        opts.duplicatePolicy = parseDuplicatePolicy(args[++i].toString('utf8'));
+      } else if (token === 'ON_DUPLICATE' && i + 1 < args.length) {
+        opts.onDuplicate = parseDuplicatePolicy(args[++i].toString('utf8'));
+      } else if (token === 'LABELS') {
+        const labels: Record<string, string> = {};
+        while (i + 2 < args.length) {
+          const k = args[++i].toString('utf8');
+          const v = args[++i].toString('utf8');
+          labels[k] = v;
+        }
+        opts.labels = labels;
+      }
+    }
+    return opts;
+  }
+
+  private parseTsIncrAofOptions(
+    args: Buffer[],
+    startIdx: number
+  ): { timestamp?: number | '*'; retentionMs?: number; labels?: Record<string, string> } {
+    const opts: { timestamp?: number | '*'; retentionMs?: number; labels?: Record<string, string> } = {};
+    for (let i = startIdx; i < args.length; i++) {
+      const token = args[i].toString('utf8').toUpperCase();
+      if (token === 'TIMESTAMP' && i + 1 < args.length) {
+        const rawTs = args[++i].toString('utf8');
+        opts.timestamp = rawTs === '*' ? '*' : Number(rawTs);
+      } else if (token === 'RETENTION' && i + 1 < args.length) {
+        opts.retentionMs = Number(args[++i].toString('utf8'));
+      } else if (token === 'LABELS') {
+        const labels: Record<string, string> = {};
+        while (i + 2 < args.length) {
+          const k = args[++i].toString('utf8');
+          const v = args[++i].toString('utf8');
+          labels[k] = v;
+        }
+        opts.labels = labels;
+      }
+    }
+    return opts;
+  }
+
+  public tsCreate(key: string, options: TimeSeriesOptions = {}): boolean {
+    const existing = this.store.get(key);
+    if (existing && !this.isExpired(key, existing)) {
+      throw new Error('ERR TSDB: key already exists');
+    }
+
+    const { ts } = this.createTimeSeriesInternal(key, options);
+    const aofArgs: string[] = [
+      'TS.CREATE',
+      key,
+      'RETENTION',
+      ts.retentionMs.toString(),
+      'DUPLICATE_POLICY',
+      ts.duplicatePolicy,
+    ];
+    const labelPairs = ts.getLabelPairs();
+    if (labelPairs.length > 0) {
+      aofArgs.push('LABELS');
+      for (const [k, v] of labelPairs) {
+        aofArgs.push(k, v ?? '');
+      }
+    }
+    this.logAOF(aofArgs);
+    return true;
+  }
+
+  public tsAdd(
+    key: string,
+    timestamp: number | '*',
+    value: number,
+    options: TimeSeriesAddOptions = {}
+  ): number {
+    if (!Number.isFinite(value)) {
+      throw new Error('ERR TSDB: value is not a valid finite float');
+    }
+    if (timestamp !== '*' && (!Number.isSafeInteger(timestamp) || timestamp < 0)) {
+      throw new Error('ERR TSDB: invalid timestamp');
+    }
+    if (options.onDuplicate !== undefined) {
+      parseDuplicatePolicy(options.onDuplicate);
+    }
+
+    let entry = this.store.get(key);
+    let created = false;
+    let ts: TimeSeries;
+
+    if (!entry || this.isExpired(key, entry)) {
+      const createdRes = this.createTimeSeriesInternal(key, {
+        retentionMs: options.retentionMs,
+        duplicatePolicy: options.duplicatePolicy,
+        labels: options.labels,
+      });
+      entry = createdRes.entry;
+      ts = createdRes.ts;
+      created = true;
+    } else {
+      if (entry.data.type !== 'TSDB-TYPE') {
+        throw new WrongTypeError();
+      }
+      ts = entry.data.value as TimeSeries;
+    }
+
+    this.reclaimMemoryEstimate(key, entry.data);
+    let resolvedTs: number;
+    try {
+      resolvedTs = ts.add(timestamp, value, options.onDuplicate);
+    } catch (err) {
+      this.trackMemoryEstimate(key, entry.data);
+      if (created) {
+        this.deleteInternal(key, true);
+      }
+      throw err;
+    }
+    this.trackMemoryEstimate(key, entry.data);
+
+    entry.updatedAt = Date.now();
+    this.recordAccess(entry);
+
+    const aofArgs: string[] = ['TS.ADD', key, resolvedTs.toString(), value.toString()];
+    if (created) {
+      if (ts.retentionMs > 0) {
+        aofArgs.push('RETENTION', ts.retentionMs.toString());
+      }
+      if (ts.duplicatePolicy !== 'BLOCK') {
+        aofArgs.push('DUPLICATE_POLICY', ts.duplicatePolicy);
+      }
+    }
+    if (options.onDuplicate !== undefined) {
+      aofArgs.push('ON_DUPLICATE', parseDuplicatePolicy(options.onDuplicate));
+    }
+    if (created) {
+      const labelPairs = ts.getLabelPairs();
+      if (labelPairs.length > 0) {
+        aofArgs.push('LABELS');
+        for (const [k, v] of labelPairs) {
+          aofArgs.push(k, v ?? '');
+        }
+      }
+    }
+    this.logAOF(aofArgs);
+    return resolvedTs;
+  }
+
+  public tsMAdd(
+    entries: Array<{ key: string; timestamp: number | '*'; value: number }>
+  ): Array<{ timestamp: number } | { error: string }> {
+    const results: Array<{ timestamp: number } | { error: string }> = [];
+    const succeededAof: string[] = [];
+
+    for (const item of entries) {
+      const existing = this.store.get(item.key);
+      if (!existing || this.isExpired(item.key, existing)) {
+        results.push({ error: 'ERR TSDB: the key does not exist' });
+        continue;
+      }
+      if (existing.data.type !== 'TSDB-TYPE') {
+        results.push({ error: new WrongTypeError().message });
+        continue;
+      }
+
+      const ts = existing.data.value as TimeSeries;
+      this.reclaimMemoryEstimate(item.key, existing.data);
+      try {
+        const resolvedTs = ts.add(item.timestamp, item.value);
+        this.trackMemoryEstimate(item.key, existing.data);
+        existing.updatedAt = Date.now();
+        this.recordAccess(existing);
+        results.push({ timestamp: resolvedTs });
+        succeededAof.push(item.key, resolvedTs.toString(), item.value.toString());
+      } catch (err: any) {
+        this.trackMemoryEstimate(item.key, existing.data);
+        results.push({ error: err?.message ?? String(err) });
+      }
+    }
+
+    if (succeededAof.length > 0) {
+      this.logAOF(['TS.MADD', ...succeededAof]);
+    }
+    return results;
+  }
+
+  public tsIncrBy(
+    key: string,
+    delta: number,
+    options: { timestamp?: number | '*'; retentionMs?: number; labels?: Record<string, string> } = {}
+  ): number {
+    return this.tsIncrDecrInternal(key, delta, 'TS.INCRBY', options);
+  }
+
+  public tsDecrBy(
+    key: string,
+    delta: number,
+    options: { timestamp?: number | '*'; retentionMs?: number; labels?: Record<string, string> } = {}
+  ): number {
+    return this.tsIncrDecrInternal(key, delta, 'TS.DECRBY', options);
+  }
+
+  private tsIncrDecrInternal(
+    key: string,
+    delta: number,
+    cmdName: 'TS.INCRBY' | 'TS.DECRBY',
+    options: { timestamp?: number | '*'; retentionMs?: number; labels?: Record<string, string> }
+  ): number {
+    if (!Number.isFinite(delta)) {
+      throw new Error('ERR TSDB: value is not a valid finite float');
+    }
+    if (
+      options.timestamp !== undefined &&
+      options.timestamp !== '*' &&
+      (!Number.isSafeInteger(options.timestamp) || options.timestamp < 0)
+    ) {
+      throw new Error('ERR TSDB: invalid timestamp');
+    }
+
+    let entry = this.store.get(key);
+    let created = false;
+    let ts: TimeSeries;
+
+    if (!entry || this.isExpired(key, entry)) {
+      const createdRes = this.createTimeSeriesInternal(key, {
+        retentionMs: options.retentionMs,
+        labels: options.labels,
+      });
+      entry = createdRes.entry;
+      ts = createdRes.ts;
+      created = true;
+    } else {
+      if (entry.data.type !== 'TSDB-TYPE') {
+        throw new WrongTypeError();
+      }
+      ts = entry.data.value as TimeSeries;
+    }
+
+    this.reclaimMemoryEstimate(key, entry.data);
+    let resolvedTs: number;
+    try {
+      resolvedTs =
+        cmdName === 'TS.INCRBY'
+          ? ts.incrBy(delta, options.timestamp)
+          : ts.decrBy(delta, options.timestamp);
+    } catch (err) {
+      this.trackMemoryEstimate(key, entry.data);
+      if (created) {
+        this.deleteInternal(key, true);
+      }
+      throw err;
+    }
+    this.trackMemoryEstimate(key, entry.data);
+
+    entry.updatedAt = Date.now();
+    this.recordAccess(entry);
+
+    const aofArgs: string[] = [cmdName, key, delta.toString(), 'TIMESTAMP', resolvedTs.toString()];
+    if (created) {
+      if (ts.retentionMs > 0) {
+        aofArgs.push('RETENTION', ts.retentionMs.toString());
+      }
+      const labelPairs = ts.getLabelPairs();
+      if (labelPairs.length > 0) {
+        aofArgs.push('LABELS');
+        for (const [k, v] of labelPairs) {
+          aofArgs.push(k, v ?? '');
+        }
+      }
+    }
+    this.logAOF(aofArgs);
+    return resolvedTs;
+  }
+
+  public tsGet(key: string): TimeSeriesSample | null {
+    const { entry, ts } = this.getTimeSeriesEntry(key);
+    this.recordAccess(entry);
+    return ts.get();
+  }
+
+  public tsRange(
+    key: string,
+    fromTimestamp: number,
+    toTimestamp: number,
+    options: TimeSeriesRangeOptions = {}
+  ): TimeSeriesSample[] {
+    const { entry, ts } = this.getTimeSeriesEntry(key);
+    this.recordAccess(entry);
+    return ts.range(fromTimestamp, toTimestamp, options);
+  }
+
+  public tsRevRange(
+    key: string,
+    fromTimestamp: number,
+    toTimestamp: number,
+    options: TimeSeriesRangeOptions = {}
+  ): TimeSeriesSample[] {
+    const { entry, ts } = this.getTimeSeriesEntry(key);
+    this.recordAccess(entry);
+    return ts.revRange(fromTimestamp, toTimestamp, options);
+  }
+
+  public tsInfo(key: string): TimeSeriesInfo {
+    const { entry, ts } = this.getTimeSeriesEntry(key);
+    this.recordAccess(entry);
+    return ts.info();
+  }
+
+  private collectPositiveCandidates(filters: LabelFilter[]): Set<string> | null {
+    let best: Set<string> | null = null;
+
+    for (const filter of filters) {
+      let current: Set<string> | null = null;
+
+      if (filter.type === 'eq') {
+        const valueMap = this.tsLabelIndex.get(filter.label);
+        current = valueMap?.get(filter.value) ? new Set(valueMap.get(filter.value)!) : new Set();
+      } else if (filter.type === 'exists') {
+        current = new Set<string>();
+        const valueMap = this.tsLabelIndex.get(filter.label);
+        if (valueMap) {
+          for (const keySet of valueMap.values()) {
+            for (const k of keySet) current.add(k);
+          }
+        }
+      } else if (filter.type === 'in') {
+        current = new Set<string>();
+        const valueMap = this.tsLabelIndex.get(filter.label);
+        if (valueMap) {
+          for (const v of filter.values) {
+            const keySet = valueMap.get(v);
+            if (keySet) {
+              for (const k of keySet) current.add(k);
+            }
+          }
+        }
+      }
+
+      if (current !== null) {
+        if (best === null || current.size < best.size) {
+          best = current;
+        }
+        if (best.size === 0) return best;
+      }
+    }
+
+    return best;
+  }
+
+  public tsQueryIndex(filterExprs: string[]): string[] {
+    if (filterExprs.length === 0) {
+      throw new Error('ERR TSDB: please provide at least one filter');
+    }
+
+    const filters = filterExprs.map((expr) => parseLabelFilter(expr));
+    const candidateSource = this.collectPositiveCandidates(filters) ?? Array.from(this.tsKeyLabels.keys());
+    const matched: string[] = [];
+
+    for (const key of candidateSource) {
+      const entry = this.store.get(key);
+      if (!entry || this.isExpired(key, entry) || entry.data.type !== 'TSDB-TYPE') {
+        continue;
+      }
+      const ts = entry.data.value as TimeSeries;
+      if (ts.matchesFilters(filters)) {
+        matched.push(key);
+      }
+    }
+
+    matched.sort();
+    return matched;
+  }
+
+  public tsMRange(
+    fromTimestamp: number,
+    toTimestamp: number,
+    filterExprs: string[],
+    options: TimeSeriesMRangeOptions = {}
+  ): TimeSeriesMRangeEntry[] {
+    if (options.withLabels && options.selectedLabels !== undefined) {
+      throw new Error('ERR TSDB: WITHLABELS and SELECTED_LABELS are mutually exclusive');
+    }
+
+    const keys = this.tsQueryIndex(filterExprs);
+    const results: TimeSeriesMRangeEntry[] = [];
+
+    for (const key of keys) {
+      const entry = this.store.get(key);
+      if (!entry || this.isExpired(key, entry) || entry.data.type !== 'TSDB-TYPE') {
+        continue;
+      }
+      const ts = entry.data.value as TimeSeries;
+      const samples = ts.range(fromTimestamp, toTimestamp, {
+        count: options.count,
+        aggregation: options.aggregation,
+      });
+      this.recordAccess(entry);
+
+      const labels: Array<[string, string | null]> = options.withLabels
+        ? ts.getLabelPairs()
+        : options.selectedLabels !== undefined
+          ? ts.getLabelPairs(options.selectedLabels)
+          : [];
+
+      results.push({ key, labels, samples });
+    }
+
+    return results;
   }
 }
