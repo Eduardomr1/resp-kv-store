@@ -6,6 +6,15 @@ import type { RESPValue } from './resp/types.ts';
 import { StorageEngine } from './storage/engine.ts';
 import { WrongTypeError, type SetOptions, type GetExOptions, type RestoreOptions } from './storage/types.ts';
 import type { StreamEntry } from './storage/stream.ts';
+import {
+  parseDuplicatePolicy,
+  parseAggregationType,
+  type DuplicatePolicy,
+  type TimeSeriesOptions,
+  type TimeSeriesAddOptions,
+  type TimeSeriesRangeOptions,
+  type TimeSeriesMRangeOptions,
+} from './storage/timeseries.ts';
 import { OOMError, type EvictionPolicy } from './eviction/types.ts';
 import { RDBEncoder } from './storage/rdb.ts';
 import { ReplicationManager } from './replication/manager.ts';
@@ -207,6 +216,7 @@ export class TCPServer {
     'CF.RESERVE', 'CF.ADD', 'CF.ADDNX', 'CF.INSERT', 'CF.DEL',
     'TOPK.RESERVE', 'TOPK.ADD', 'TOPK.INCRBY',
     'TDIGEST.CREATE', 'TDIGEST.ADD', 'TDIGEST.RESET', 'TDIGEST.MERGE',
+    'TS.CREATE', 'TS.ADD', 'TS.MADD', 'TS.INCRBY', 'TS.DECRBY',
     'RESTORE'
   ]);
 
@@ -231,6 +241,93 @@ export class TCPServer {
     if (val === -Infinity) return '-inf';
     if (Object.is(val, -0)) return '0';
     return val.toString();
+  }
+
+  private static parseTsTimestamp(raw: string): number | '*' | null {
+    if (raw === '*') return '*';
+    const parsed = TCPServer.parseStrictInt(raw);
+    if (parsed === null || parsed < 0) return null;
+    return parsed;
+  }
+
+  private static parseTsRangeBound(raw: string, bound: 'from' | 'to'): number | null {
+    if (bound === 'from' && raw === '-') return 0;
+    if (bound === 'to' && raw === '+') return Number.MAX_SAFE_INTEGER;
+    const parsed = TCPServer.parseStrictInt(raw);
+    if (parsed === null || parsed < 0) return null;
+    return parsed;
+  }
+
+  private static parseTsAlign(raw: string): number | '-' | '+' | null {
+    const lower = raw.toLowerCase();
+    if (lower === '-' || lower === 'start') return '-';
+    if (lower === '+' || lower === 'end') return '+';
+    const parsed = TCPServer.parseStrictInt(raw);
+    if (parsed === null || parsed < 0) return null;
+    return parsed;
+  }
+
+  private static parseTsRangeClause(
+    args: RESPValue[],
+    startIdx: number,
+    cmdName: string
+  ): { options: TimeSeriesRangeOptions } | { error: string } {
+    const options: TimeSeriesRangeOptions = {};
+    let pendingAlign: number | '-' | '+' | undefined;
+
+    for (let i = startIdx; i < args.length; i++) {
+      const opt = (args[i] as any).value.toString('utf8').toUpperCase();
+      if (opt === 'COUNT') {
+        if (i + 1 >= args.length) {
+          return { error: `ERR syntax error in ${cmdName}` };
+        }
+        const count = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+        if (count === null || count < 0) {
+          return { error: 'ERR TSDB: COUNT must be a non-negative integer' };
+        }
+        options.count = count;
+      } else if (opt === 'ALIGN') {
+        if (i + 1 >= args.length) {
+          return { error: `ERR syntax error in ${cmdName}` };
+        }
+        const align = TCPServer.parseTsAlign((args[++i] as any).value.toString('utf8'));
+        if (align === null) {
+          return { error: 'ERR TSDB: invalid ALIGN value' };
+        }
+        pendingAlign = align;
+      } else if (opt === 'AGGREGATION') {
+        if (i + 2 >= args.length) {
+          return { error: `ERR syntax error in ${cmdName}` };
+        }
+        const rawAgg = (args[++i] as any).value.toString('utf8');
+        let aggType;
+        try {
+          aggType = parseAggregationType(rawAgg);
+        } catch (err: any) {
+          return { error: err.message };
+        }
+        const bucketDuration = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+        if (bucketDuration === null || bucketDuration <= 0) {
+          return { error: 'ERR TSDB: bucketDuration must be a positive integer' };
+        }
+        options.aggregation = {
+          type: aggType,
+          bucketDuration,
+          align: pendingAlign,
+        };
+      } else {
+        return { error: `ERR syntax error in ${cmdName}` };
+      }
+    }
+
+    if (pendingAlign !== undefined) {
+      if (!options.aggregation) {
+        return { error: 'ERR TSDB: ALIGN cannot be specified without AGGREGATION' };
+      }
+      options.aggregation.align = pendingAlign;
+    }
+
+    return { options };
   }
 
   private touchKeysForCommand(commandName: string, args: RESPValue[]): void {
@@ -2615,6 +2712,468 @@ export class TCPServer {
           } catch (err: any) {
             if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
             this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        // =======================
+        // REDIS TIME SERIES (TS)
+        // =======================
+        case 'TS.CREATE': {
+          if (args.length < 2) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'ts.create' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const opts: TimeSeriesOptions = {};
+
+          for (let i = 2; i < args.length; i++) {
+            const opt = (args[i] as any).value.toString('utf8').toUpperCase();
+            if (opt === 'RETENTION') {
+              if (i + 1 >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR syntax error in TS.CREATE');
+              }
+              const ret = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+              if (ret === null || ret < 0) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR TSDB: invalid retention time');
+              }
+              opts.retentionMs = ret;
+            } else if (opt === 'DUPLICATE_POLICY') {
+              if (i + 1 >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR syntax error in TS.CREATE');
+              }
+              try {
+                opts.duplicatePolicy = parseDuplicatePolicy((args[++i] as any).value.toString('utf8'));
+              } catch (err: any) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError(err.message);
+              }
+            } else if (opt === 'LABELS') {
+              const remaining = args.length - (i + 1);
+              if (remaining % 2 !== 0) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR TSDB: LABELS requires key-value pairs');
+              }
+              const labels: Record<string, string> = {};
+              while (i + 2 < args.length) {
+                const lk = (args[++i] as any).value.toString('utf8');
+                const lv = (args[++i] as any).value.toString('utf8');
+                labels[lk] = lv;
+              }
+              opts.labels = labels;
+            } else {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR syntax error in TS.CREATE');
+            }
+          }
+
+          try {
+            this.engine.tsCreate(key, opts);
+            this.lastMutatedKeys = [key];
+            return RESP_CONSTANTS.OK;
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TS.ADD': {
+          if (args.length < 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'ts.add' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const ts = TCPServer.parseTsTimestamp((args[2] as any).value.toString('utf8'));
+          if (ts === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('ERR TSDB: invalid timestamp');
+          }
+          const val = TCPServer.parseStrictFloat((args[3] as any).value.toString('utf8'));
+          if (val === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('ERR TSDB: invalid value');
+          }
+
+          const opts: TimeSeriesAddOptions = {};
+          for (let i = 4; i < args.length; i++) {
+            const opt = (args[i] as any).value.toString('utf8').toUpperCase();
+            if (opt === 'RETENTION') {
+              if (i + 1 >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR syntax error in TS.ADD');
+              }
+              const ret = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+              if (ret === null || ret < 0) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR TSDB: invalid retention time');
+              }
+              opts.retentionMs = ret;
+            } else if (opt === 'DUPLICATE_POLICY') {
+              if (i + 1 >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR syntax error in TS.ADD');
+              }
+              try {
+                opts.duplicatePolicy = parseDuplicatePolicy((args[++i] as any).value.toString('utf8'));
+              } catch (err: any) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError(err.message);
+              }
+            } else if (opt === 'ON_DUPLICATE') {
+              if (i + 1 >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR syntax error in TS.ADD');
+              }
+              try {
+                opts.onDuplicate = parseDuplicatePolicy((args[++i] as any).value.toString('utf8'));
+              } catch (err: any) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError(err.message);
+              }
+            } else if (opt === 'LABELS') {
+              const remaining = args.length - (i + 1);
+              if (remaining % 2 !== 0) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR TSDB: LABELS requires key-value pairs');
+              }
+              const labels: Record<string, string> = {};
+              while (i + 2 < args.length) {
+                const lk = (args[++i] as any).value.toString('utf8');
+                const lv = (args[++i] as any).value.toString('utf8');
+                labels[lk] = lv;
+              }
+              opts.labels = labels;
+            } else {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR syntax error in TS.ADD');
+            }
+          }
+
+          try {
+            const resolvedTs = this.engine.tsAdd(key, ts, val, opts);
+            this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeInteger(resolvedTs);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TS.MADD': {
+          if (args.length < 4 || (args.length - 1) % 3 !== 0) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'ts.madd' command");
+          }
+          const entries: Array<{ key: string; timestamp: number | '*'; value: number }> = [];
+          for (let i = 1; i + 2 < args.length; i += 3) {
+            const key = (args[i] as any).value.toString('utf8');
+            const ts = TCPServer.parseTsTimestamp((args[i + 1] as any).value.toString('utf8'));
+            if (ts === null) {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR TSDB: invalid timestamp');
+            }
+            const val = TCPServer.parseStrictFloat((args[i + 2] as any).value.toString('utf8'));
+            if (val === null) {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR TSDB: invalid value');
+            }
+            entries.push({ key, timestamp: ts, value: val });
+          }
+
+          const results = this.engine.tsMAdd(entries);
+          const mutatedKeys = new Set<string>();
+          const encoded: (number | RESPValue)[] = results.map((res, idx) => {
+            if ('timestamp' in res) {
+              mutatedKeys.add(entries[idx]!.key);
+              return res.timestamp;
+            }
+            return { type: 'error', value: res.error };
+          });
+
+          if (mutatedKeys.size > 0) {
+            this.lastMutatedKeys = Array.from(mutatedKeys);
+          } else {
+            this.lastCommandMutated = false;
+          }
+          return RESPSerializer.encodeArray(encoded);
+        }
+
+        case 'TS.INCRBY':
+        case 'TS.DECRBY': {
+          if (args.length < 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(
+              `wrong number of arguments for '${commandName.toLowerCase()}' command`
+            );
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const delta = TCPServer.parseStrictFloat((args[2] as any).value.toString('utf8'));
+          if (delta === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('ERR TSDB: invalid value');
+          }
+
+          const opts: { timestamp?: number | '*'; retentionMs?: number; labels?: Record<string, string> } = {};
+          for (let i = 3; i < args.length; i++) {
+            const opt = (args[i] as any).value.toString('utf8').toUpperCase();
+            if (opt === 'TIMESTAMP') {
+              if (i + 1 >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError(`ERR syntax error in ${commandName}`);
+              }
+              const parsedTs = TCPServer.parseTsTimestamp((args[++i] as any).value.toString('utf8'));
+              if (parsedTs === null) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR TSDB: invalid timestamp');
+              }
+              opts.timestamp = parsedTs;
+            } else if (opt === 'RETENTION') {
+              if (i + 1 >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError(`ERR syntax error in ${commandName}`);
+              }
+              const ret = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+              if (ret === null || ret < 0) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR TSDB: invalid retention time');
+              }
+              opts.retentionMs = ret;
+            } else if (opt === 'LABELS') {
+              const remaining = args.length - (i + 1);
+              if (remaining % 2 !== 0) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR TSDB: LABELS requires key-value pairs');
+              }
+              const labels: Record<string, string> = {};
+              while (i + 2 < args.length) {
+                const lk = (args[++i] as any).value.toString('utf8');
+                const lv = (args[++i] as any).value.toString('utf8');
+                labels[lk] = lv;
+              }
+              opts.labels = labels;
+            } else {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError(`ERR syntax error in ${commandName}`);
+            }
+          }
+
+          try {
+            const resolvedTs =
+              commandName === 'TS.INCRBY'
+                ? this.engine.tsIncrBy(key, delta, opts)
+                : this.engine.tsDecrBy(key, delta, opts);
+            this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeInteger(resolvedTs);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TS.GET': {
+          if (args.length !== 2) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'ts.get' command");
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          try {
+            const sample = this.engine.tsGet(key);
+            if (!sample) return RESP_CONSTANTS.EMPTY_ARRAY;
+            return RESPSerializer.encodeArray([sample.timestamp, TCPServer.formatFloat(sample.value)]);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TS.RANGE':
+        case 'TS.REVRANGE': {
+          if (args.length < 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(
+              `wrong number of arguments for '${commandName.toLowerCase()}' command`
+            );
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          const fromTs = TCPServer.parseTsRangeBound((args[2] as any).value.toString('utf8'), 'from');
+          const toTs = TCPServer.parseTsRangeBound((args[3] as any).value.toString('utf8'), 'to');
+          if (fromTs === null || toTs === null) {
+            return RESPSerializer.encodeError('ERR TSDB: invalid timestamp');
+          }
+
+          const parsed = TCPServer.parseTsRangeClause(args, 4, commandName);
+          if ('error' in parsed) {
+            return RESPSerializer.encodeError(parsed.error);
+          }
+
+          try {
+            const samples =
+              commandName === 'TS.RANGE'
+                ? this.engine.tsRange(key, fromTs, toTs, parsed.options)
+                : this.engine.tsRevRange(key, fromTs, toTs, parsed.options);
+            return RESPSerializer.encodeArray(
+              samples.map((s) => [s.timestamp, TCPServer.formatFloat(s.value)] as any)
+            );
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TS.QUERYINDEX': {
+          if (args.length < 2) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'ts.queryindex' command");
+          }
+          this.lastCommandMutated = false;
+          const filters = args.slice(1).map((a: any) => a.value.toString('utf8'));
+          try {
+            const keys = this.engine.tsQueryIndex(filters);
+            return RESPSerializer.encodeArray(keys);
+          } catch (err: any) {
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TS.MRANGE': {
+          if (args.length < 5) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'ts.mrange' command");
+          }
+          this.lastCommandMutated = false;
+          const fromTs = TCPServer.parseTsRangeBound((args[1] as any).value.toString('utf8'), 'from');
+          const toTs = TCPServer.parseTsRangeBound((args[2] as any).value.toString('utf8'), 'to');
+          if (fromTs === null || toTs === null) {
+            return RESPSerializer.encodeError('ERR TSDB: invalid timestamp');
+          }
+
+          const opts: TimeSeriesMRangeOptions = {};
+          let pendingAlign: number | '-' | '+' | undefined;
+          let filterIdx = -1;
+
+          for (let i = 3; i < args.length; i++) {
+            const opt = (args[i] as any).value.toString('utf8').toUpperCase();
+            if (opt === 'FILTER') {
+              filterIdx = i + 1;
+              break;
+            } else if (opt === 'COUNT') {
+              if (i + 1 >= args.length) {
+                return RESPSerializer.encodeError('ERR syntax error in TS.MRANGE');
+              }
+              const count = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+              if (count === null || count < 0) {
+                return RESPSerializer.encodeError('ERR TSDB: COUNT must be a non-negative integer');
+              }
+              opts.count = count;
+            } else if (opt === 'ALIGN') {
+              if (i + 1 >= args.length) {
+                return RESPSerializer.encodeError('ERR syntax error in TS.MRANGE');
+              }
+              const align = TCPServer.parseTsAlign((args[++i] as any).value.toString('utf8'));
+              if (align === null) {
+                return RESPSerializer.encodeError('ERR TSDB: invalid ALIGN value');
+              }
+              pendingAlign = align;
+            } else if (opt === 'AGGREGATION') {
+              if (i + 2 >= args.length) {
+                return RESPSerializer.encodeError('ERR syntax error in TS.MRANGE');
+              }
+              let aggType;
+              try {
+                aggType = parseAggregationType((args[++i] as any).value.toString('utf8'));
+              } catch (err: any) {
+                return RESPSerializer.encodeError(err.message);
+              }
+              const bucketDuration = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+              if (bucketDuration === null || bucketDuration <= 0) {
+                return RESPSerializer.encodeError('ERR TSDB: bucketDuration must be a positive integer');
+              }
+              opts.aggregation = {
+                type: aggType,
+                bucketDuration,
+                align: pendingAlign,
+              };
+            } else if (opt === 'WITHLABELS') {
+              opts.withLabels = true;
+            } else if (opt === 'SELECTED_LABELS') {
+              const selected: string[] = [];
+              const stopWords = new Set(['FILTER', 'COUNT', 'ALIGN', 'AGGREGATION', 'WITHLABELS']);
+              while (i + 1 < args.length) {
+                const next = (args[i + 1] as any).value.toString('utf8');
+                if (stopWords.has(next.toUpperCase())) break;
+                selected.push(next);
+                i++;
+              }
+              if (selected.length === 0) {
+                return RESPSerializer.encodeError('ERR TSDB: SELECTED_LABELS requires at least one label');
+              }
+              opts.selectedLabels = selected;
+            } else {
+              return RESPSerializer.encodeError('ERR syntax error in TS.MRANGE');
+            }
+          }
+
+          if (pendingAlign !== undefined) {
+            if (!opts.aggregation) {
+              return RESPSerializer.encodeError('ERR TSDB: ALIGN cannot be specified without AGGREGATION');
+            }
+            opts.aggregation.align = pendingAlign;
+          }
+
+          if (filterIdx === -1 || filterIdx >= args.length) {
+            return RESPSerializer.encodeError('ERR TSDB: FILTER clause with at least one filter is required');
+          }
+
+          const filters = args.slice(filterIdx).map((a: any) => a.value.toString('utf8'));
+          try {
+            const entries = this.engine.tsMRange(fromTs, toTs, filters, opts);
+            const payload = entries.map((e) => [
+              e.key,
+              e.labels.map(([k, v]) => [k, v]),
+              e.samples.map((s) => [s.timestamp, TCPServer.formatFloat(s.value)]),
+            ]);
+            return RESPSerializer.encodeArray(payload as any);
+          } catch (err: any) {
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'TS.INFO': {
+          if (args.length !== 2) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'ts.info' command");
+          }
+          this.lastCommandMutated = false;
+          const key = (args[1] as any).value.toString('utf8');
+          try {
+            const info = this.engine.tsInfo(key);
+            const labelPairs = Object.entries(info.labels).map(([k, v]) => [k, v]);
+            return RESPSerializer.encodeArray([
+              'totalSamples',
+              info.totalSamples,
+              'memoryUsage',
+              info.memoryUsage,
+              'firstTimestamp',
+              info.firstTimestamp,
+              'lastTimestamp',
+              info.lastTimestamp,
+              'retentionTime',
+              info.retentionTime,
+              'duplicatePolicy',
+              info.duplicatePolicy.toLowerCase(),
+              'labels',
+              labelPairs as any,
+            ]);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
             return RESPSerializer.encodeError(err.message);
           }
         }
