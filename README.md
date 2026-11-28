@@ -111,13 +111,13 @@ Diseñado con estándares de **Systems & Backend Core Engineering**: seguridad b
 - **AOF (Append-Only File)**:
   - Registro de transacciones Write-Ahead Log serializado en formato nativo RESP.
   - Políticas de sincronización configurables: `always` (fsync por comando), `everysec` (flush asíncrono cada segundo), y `no` (delegado al OS).
-  - Reescritura atómica en segundo plano (`BGREWRITEAOF`) mediante archivo temporal y renombrado atómico para compactación, preservando también estructuras probabilísticas (`MBbloom--`, `CMSketch-`, `Cuckoo---`, `TopK-`, `TDigest--`) y `Streams` sin pérdida de estado.
+  - Reescritura atómica en segundo plano (`BGREWRITEAOF`) mediante archivo temporal y renombrado atómico para compactación, preservando también estructuras probabilísticas (`MBbloom--`, `CMSketch-`, `Cuckoo---`, `TopK-`, `TDigest--`), series temporales (`TSDB-TYPE`) y `Streams` sin pérdida de estado.
   - Replay automático al reiniciar el servidor (incluyendo comandos `RESTORE` binarios).
-- **RDB (Snapshot Binario `REDIS0011` para los 11 tipos de datos)**:
+- **RDB (Snapshot Binario `REDIS0011` para los 12 tipos de datos)**:
   - Volcado binario compacto con prefijos de longitud y soporte exhaustivo para:
     - Tipos base (`0x00`..`0x04`): Strings, Lists, Sets, Sorted Sets y Hashes.
     - Streams (`0x0F` / `TYPE_STREAM`): preservando entradas binarias y el `lastId` exacto incluso tras recorte `MAXLEN 0`.
-    - Módulos Probabilísticos (`0x07` / `TYPE_MODULE_2`): codecs binarios deterministas versionados para `MBbloom--` (Bloom Filter), `CMSketch-` (Count-Min Sketch), `Cuckoo---` (Cuckoo Filter), `TopK-` (HeavyKeeper + Min-Heap) y `TDigest--` (Streaming Quantile Estimator), con validación de cotas previa a la asignación de memoria.
+    - Módulos Probabilísticos y Analíticos (`0x07` / `TYPE_MODULE_2`): codecs binarios deterministas versionados para `MBbloom--` (Bloom Filter), `CMSketch-` (Count-Min Sketch), `Cuckoo---` (Cuckoo Filter), `TopK-` (HeavyKeeper + Min-Heap), `TDigest--` (Streaming Quantile Estimator) y `TSDB-TYPE` (RedisTimeSeries con compresión Delta-of-Delta + ZigZag LEB128 varint), con validación de cotas previa a la asignación de memoria.
   - Expiraciones en milisegundos (`0xFC`) libres de opcodes huérfanos, descarte automático de claves expiradas en carga e integridad asegurada mediante checksum de 64 bits (CRC64).
   - Operaciones síncronas (`SAVE`) y no bloqueantes en background (`BGSAVE`).
 - **Migración y Serialización por Clave (`DUMP` / `RESTORE`)**:
@@ -269,9 +269,27 @@ Diseñado con estándares de **Systems & Backend Core Engineering**: seguridad b
   - `TDIGEST.INFO key`: Retorna metadatos completos (`Compression`, `Capacity`, `Merged nodes`, `Unmerged nodes`, `Merged weight`, `Unmerged weight`, `Observations`, `Total compressions`, `Memory usage`).
   - `TDIGEST.MERGE destination-key numkeys source-key [source-key ...] [COMPRESSION compression] [OVERRIDE]`: Fusiona múltiples T-Digests conservando exactitud en colas.
 
-### 22. Diagnóstico de Memoria y Codificación
+### 22. RedisTimeSeries (`TS.*` / `TSDB-TYPE`): Motor de Series Temporales en Memoria
+- Motor analítico de series temporales de muestras `(timestamp_ms, float64)` estrictamente ordenadas con búsqueda binaria $O(\log N)$ y agregaciones en ventanas temporales en una sola pasada $O(K)$.
+- **Retención Deslizante, Políticas de Duplicados e Índice Secundario de Etiquetas**:
+  - Ventana de retención configurable (`RETENTION`) relativa al último timestamp registrado, con poda automática de muestras vencidas y rechazo de muestras fuera de ventana.
+  - Seis políticas de resolución ante timestamps duplicados: `BLOCK`, `FIRST`, `LAST`, `MIN`, `MAX` y `SUM` (con anulación puntual por inserción vía `ON_DUPLICATE`).
+  - Índice secundario invertido de etiquetas (`label -> value -> Set<key>`) sincronizado automáticamente con `DEL`, `SET`, `FLUSHALL`, expiración TTL, `RESTORE` y carga RDB, soportando filtros `=`, `!=`, existencia (`label!=`, `label=`) y pertenencia a conjunto (`label=(v1,v2)`, `label!=(v1,v2)`).
+  - Serialización binaria compacta mediante **Delta-of-Delta + ZigZag LEB128 varint** para timestamps (compresión hasta 1 byte por muestra en cadencias regulares) y `float64` sin pérdida para valores.
+- Comandos soportados:
+  - `TS.CREATE key [RETENTION ms] [DUPLICATE_POLICY policy] [LABELS label value ...]`: Crea una serie temporal configurada.
+  - `TS.ADD key timestamp value [RETENTION ms] [ON_DUPLICATE policy] [DUPLICATE_POLICY policy] [LABELS label value ...]`: Inserta una muestra (`*` genera el epoch actual en ms) con creación automática opcional.
+  - `TS.MADD key timestamp value [key timestamp value ...]`: Inserción por lotes sobre múltiples series existentes reportando resultados o errores individuales por entrada.
+  - `TS.INCRBY key value [TIMESTAMP ts] [RETENTION ms] [LABELS label value ...]` / `TS.DECRBY ...`: Incrementa o decrementa la última muestra de la serie (actualización in-place si el timestamp coincide).
+  - `TS.GET key`: Retorna la última muestra `[timestamp, value]` (o array vacío si no tiene muestras).
+  - `TS.RANGE key from to [COUNT count] [ALIGN align] [AGGREGATION type bucketDuration]` / `TS.REVRANGE ...`: Consultas de rango ascendentes o descendentes con agregación por buckets (`avg`, `sum`, `min`, `max`, `count`, `first`, `last`, `range`).
+  - `TS.QUERYINDEX filter [filter ...]`: Consulta el índice secundario de etiquetas devolviendo las claves coincidentes ordenadas.
+  - `TS.MRANGE from to [COUNT count] [ALIGN align] [AGGREGATION type bucketDuration] [WITHLABELS | SELECTED_LABELS label ...] FILTER filter [filter ...]`: Consulta multi-serie por filtros de etiquetas con proyección de etiquetas y agregaciones.
+  - `TS.INFO key`: Retorna metadatos completos (`totalSamples`, `memoryUsage`, `firstTimestamp`, `lastTimestamp`, `retentionTime`, `duplicatePolicy`, `labels`).
+
+### 23. Diagnóstico de Memoria y Codificación
 - `MEMORY USAGE key`: Estimación de memoria en bytes consumida por una clave y su estructura interna.
-- `OBJECT ENCODING key`: Retorna el tipo de representación interna en memoria (`embstr`, `raw`, `hashtable`, `skiplist`, `quicklist`, `bloomfilter`, `count-min-sketch`, `cuckoofilter`, `topk`, `tdigest`).
+- `OBJECT ENCODING key`: Retorna el tipo de representación interna en memoria (`embstr`, `raw`, `hashtable`, `skiplist`, `quicklist`, `bloomfilter`, `count-min-sketch`, `cuckoofilter`, `topk`, `tdigest`, `timeseries`).
 - `DBSIZE`: Retorna el número total de claves presentes en la base de datos.
 
 ---
@@ -381,6 +399,20 @@ redis-cli -p 6379 TDIGEST.TRIMMED_MEAN api:latency_ms 0.1 0.9
 redis-cli -p 6379 TDIGEST.INFO api:latency_ms
 # Salida: Compression 100, Capacity 200, Observations 6, ...
 
+# RedisTimeSeries (TSDB-TYPE)
+redis-cli -p 6379 TS.CREATE sensor:temp:1 RETENTION 60000 DUPLICATE_POLICY LAST LABELS metric temp region us-east
+# Salida: OK
+redis-cli -p 6379 TS.ADD sensor:temp:1 1000 21.5
+# Salida: (integer) 1000
+redis-cli -p 6379 TS.ADD sensor:temp:1 1500 23.5
+# Salida: (integer) 1500
+redis-cli -p 6379 TS.RANGE sensor:temp:1 - + AGGREGATION avg 1000
+# Salida: 1) 1) (integer) 1000  2) "22.5"
+redis-cli -p 6379 TS.QUERYINDEX metric=temp region=us-east
+# Salida: 1) "sensor:temp:1"
+redis-cli -p 6379 TS.MRANGE - + WITHLABELS FILTER metric=temp
+# Salida: 1) 1) "sensor:temp:1"  2) 1) 1) "metric" 2) "temp" ...
+
 # Serialización binaria por clave (DUMP / RESTORE) y snapshot RDB
 redis-cli -p 6379 DUMP trending_endpoints
 redis-cli -p 6379 RESTORE trending_endpoints_backup 60000 "<payload-binario>" REPLACE
@@ -393,7 +425,7 @@ redis-cli -p 6379 INFO
 
 ## 🧪 Pruebas Unitarias y de Integración
 
-El proyecto incluye 26 archivos de pruebas (34 suites) con **196 pruebas automatizadas** que cubren todas las ramas del sistema:
+El proyecto incluye 27 archivos de pruebas (38 suites) con **207 pruebas automatizadas** que cubren todas las ramas del sistema:
 
 ```bash
 npm test
@@ -424,8 +456,9 @@ npm test
 22. `tests/topk.test.ts`: Top-K HeavyKeeper (decaimiento exponencial, Min-Heap, ciclo de vida en `StorageEngine`, persistencia/compactación AOF, transacciones OCC y comandos `TOPK.*` en vivo).
 23. `tests/rdb_extended.test.ts`: Codecs binarios deterministas, snapshots RDB v11 para `TYPE_STREAM` y `TYPE_MODULE_2` (`BloomFilter`, `CountMinSketch`, `CuckooFilter`, `TopK`), detección de corrupción/opcodes huérfanos, comandos `DUMP`/`RESTORE` (con `REPLACE`, `ABSTTL`, `-BUSYKEY`, rollback OOM, `WATCH` OCC), compactación AOF probabilística y replicación TCP en vivo.
 24. `tests/tdigest.test.ts`: T-Digest Streaming Quantile Estimator (escala $k_1$, precisión en colas p99/p99.9 con memoria acotada, `CDF`/`RANK`/`BYRANK`/`TRIMMED_MEAN`/`MERGE`, serialización binaria, ciclo de vida en `StorageEngine`, persistencia RDB/DUMP/RESTORE/AOF y suite completa `TDIGEST.*` sobre socket TCP en vivo).
+25. `tests/timeseries.test.ts`: RedisTimeSeries (`TSDB-TYPE`): ventana de retención, 6 políticas de duplicados, 8 agregaciones por bucket y modos `ALIGN`, filtros e índice secundario de etiquetas, serialización binaria Delta-of-Delta varint, ciclo de vida en `StorageEngine`, persistencia RDB/DUMP/RESTORE/AOF y suite completa `TS.*` sobre socket TCP en vivo.
 
-**Resultado de ejecución**: `196 pass, 0 fail (100% éxito)`.
+**Resultado de ejecución**: `207 pass, 0 fail (100% éxito)`.
 
 ---
 
@@ -491,6 +524,7 @@ resp-kv-store/
 │   │   ├── skiplist.ts
 │   │   ├── stream.ts
 │   │   ├── tdigest.ts           # T-Digest Streaming Quantile Estimator (escala k1 arcsin)
+│   │   ├── timeseries.ts        # RedisTimeSeries (retención, agregaciones, etiquetas y Delta-of-Delta)
 │   │   ├── topk.ts              # Top-K HeavyKeeper con decaimiento exponencial y Min-Heap acotado
 │   │   └── types.ts
 │   ├── telemetry/               # Telemetría de latencia y monitoreo de Slowlog
@@ -498,7 +532,7 @@ resp-kv-store/
 │   └── transactions/            # Engine de transacciones MULTI/EXEC y bloqueo optimista WATCH
 │       ├── manager.ts
 │       └── types.ts
-├── tests/                       # 26 archivos de pruebas unitarias y de integración (196 tests)
+├── tests/                       # 27 archivos de pruebas unitarias y de integración (207 tests)
 ├── package.json
 └── tsconfig.json
 ```
