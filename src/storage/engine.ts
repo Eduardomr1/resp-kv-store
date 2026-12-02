@@ -34,6 +34,15 @@ import {
   type TimeSeriesMRangeEntry,
   type TimeSeriesInfo,
 } from './timeseries.ts';
+import {
+  JsonDocument,
+  parseJsonValue,
+  normalizeJsonPath,
+  type JsonValue,
+  type JsonTypeName,
+  type JsonSetOptions,
+  type JsonFormatOptions,
+} from './json.ts';
 import { RDBEncoder, RDBDecoder } from './rdb.ts';
 import {
   type StorageEntry,
@@ -2638,6 +2647,8 @@ export class StorageEngine {
         return (data.value as TDigest).byteSize;
       case 'TSDB-TYPE':
         return (data.value as TimeSeries).byteSize;
+      case 'ReJSON-RL':
+        return (data.value as JsonDocument).byteSize;
       default:
         return 0;
     }
@@ -2871,6 +2882,8 @@ export class StorageEngine {
         return 'tdigest';
       case 'TSDB-TYPE':
         return 'timeseries';
+      case 'ReJSON-RL':
+        return 'rejson-rl';
       default:
         return 'raw';
     }
@@ -4007,5 +4020,402 @@ export class StorageEngine {
     }
 
     return results;
+  }
+
+  // --- RedisJSON (ReJSON-RL) Methods ---
+
+  private getJsonEntryOrNull(key: string): { entry: StorageEntry; doc: JsonDocument } | null {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      return null;
+    }
+    if (entry.data.type !== 'ReJSON-RL') {
+      throw new WrongTypeError();
+    }
+    return { entry, doc: entry.data.value as JsonDocument };
+  }
+
+  private getJsonEntryOrThrow(key: string): { entry: StorageEntry; doc: JsonDocument } {
+    const found = this.getJsonEntryOrNull(key);
+    if (!found) {
+      throw new Error("ERR could not perform this operation on a key that doesn't exist");
+    }
+    return found;
+  }
+
+  private readJsonDocument<T>(key: string, reader: (doc: JsonDocument) => T): T | null {
+    const found = this.getJsonEntryOrNull(key);
+    if (!found) {
+      this.statsCounters.misses++;
+      return null;
+    }
+    this.statsCounters.hits++;
+    this.recordAccess(found.entry);
+    return reader(found.doc);
+  }
+
+  private mutateJsonDocument<T>(
+    key: string,
+    mutator: (doc: JsonDocument) => { result: T; mutated: boolean }
+  ): T {
+    const { entry, doc } = this.getJsonEntryOrThrow(key);
+    const prevBytes = doc.byteSize;
+    const snapshot = doc.getRoot();
+
+    const { result, mutated } = mutator(doc);
+    if (!mutated) {
+      this.recordAccess(entry);
+      return result;
+    }
+
+    // Record access prior to eviction check so the target entry itself is not favored for eviction
+    this.recordAccess(entry);
+    const nextBytes = doc.byteSize;
+    const delta = nextBytes - prevBytes;
+
+    if (delta > 0) {
+      this.statsCounters.memoryEstimateBytes += delta;
+      try {
+        this.memoryGovernor.evictIfNeeded();
+      } catch (err) {
+        this.statsCounters.memoryEstimateBytes = Math.max(
+          0,
+          this.statsCounters.memoryEstimateBytes - delta
+        );
+        doc.replaceRoot(snapshot);
+        throw err;
+      }
+    } else if (delta < 0) {
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes + delta
+      );
+    }
+
+    if (this.store.has(key)) {
+      entry.updatedAt = Date.now();
+    }
+    return result;
+  }
+
+  public jsonSet(
+    key: string,
+    path: string,
+    rawJson: string | JsonValue,
+    options: JsonSetOptions = {}
+  ): boolean {
+    if (options.nx && options.xx) {
+      throw new Error('ERR syntax error');
+    }
+
+    const parsedValue = typeof rawJson === 'string' ? parseJsonValue(rawJson) : rawJson;
+    const normalizedPath = normalizeJsonPath(path);
+
+    const existing = this.store.get(key);
+    const isAlive = existing !== undefined && !this.isExpired(key, existing);
+
+    if (!isAlive) {
+      if (normalizedPath !== '$') {
+        throw new Error('ERR new objects must be created at the root');
+      }
+      if (options.xx) {
+        return false;
+      }
+
+      const doc = new JsonDocument(parsedValue);
+      const data: StorageData = { type: 'ReJSON-RL', value: doc };
+      this.trackMemoryEstimate(key, data);
+
+      try {
+        this.memoryGovernor.evictIfNeeded();
+      } catch (err) {
+        this.reclaimMemoryEstimate(key, data);
+        throw err;
+      }
+
+      const now = Date.now();
+      this.store.set(key, {
+        data,
+        expiresAt: null,
+        createdAt: now,
+        updatedAt: now,
+        lastAccessTime: now,
+        lfuCounter: LFU_INIT_VAL,
+        lfuDecayTime: now,
+      });
+
+      this.logAOF(['JSON.SET', key, '$', doc.toJsonString()]);
+      return true;
+    }
+
+    const updated = this.mutateJsonDocument(key, (doc) => {
+      const ok = doc.set(normalizedPath, parsedValue, options);
+      return { result: ok, mutated: ok };
+    });
+
+    if (updated) {
+      this.logAOF(['JSON.SET', key, normalizedPath, JSON.stringify(parsedValue)]);
+    }
+    return updated;
+  }
+
+  public jsonGet(
+    key: string,
+    paths: string[] = [],
+    format?: JsonFormatOptions
+  ): string | null {
+    return this.readJsonDocument(key, (doc) => {
+      if (paths.length === 0) {
+        return doc.toJsonString(format);
+      }
+      if (paths.length === 1) {
+        return doc.formatGetSingle(paths[0]!, format);
+      }
+      return doc.formatGetMulti(paths, format);
+    });
+  }
+
+  public jsonMGet(keys: string[], path: string = '$'): Array<string | null> {
+    const normalized = normalizeJsonPath(path);
+    return keys.map((key) =>
+      this.readJsonDocument(key, (doc) => doc.formatGetSingle(normalized))
+    );
+  }
+
+  public jsonDel(key: string, path: string = '$'): number {
+    const normalized = normalizeJsonPath(path);
+    const found = this.getJsonEntryOrNull(key);
+    if (!found) {
+      return 0;
+    }
+
+    if (normalized === '$') {
+      this.deleteInternal(key, true);
+      this.logAOF(['JSON.DEL', key, '$']);
+      return 1;
+    }
+
+    const deleted = this.mutateJsonDocument(key, (doc) => {
+      const count = doc.del(normalized);
+      return { result: count, mutated: count > 0 };
+    });
+
+    if (deleted > 0) {
+      this.logAOF(['JSON.DEL', key, normalized]);
+    }
+    return deleted;
+  }
+
+  public jsonClear(key: string, path: string = '$'): number {
+    const normalized = normalizeJsonPath(path);
+    const found = this.getJsonEntryOrNull(key);
+    if (!found) {
+      return 0;
+    }
+
+    const cleared = this.mutateJsonDocument(key, (doc) => {
+      const count = doc.clear(normalized);
+      return { result: count, mutated: count > 0 };
+    });
+
+    if (cleared > 0) {
+      this.logAOF(['JSON.CLEAR', key, normalized]);
+    }
+    return cleared;
+  }
+
+  public jsonType(key: string, path: string = '$'): JsonTypeName[] | null {
+    return this.readJsonDocument(key, (doc) => doc.type(path));
+  }
+
+  public jsonNumIncrBy(
+    key: string,
+    path: string,
+    increment: number
+  ): Array<number | null> {
+    const normalized = normalizeJsonPath(path);
+    const results = this.mutateJsonDocument(key, (doc) => {
+      const res = doc.numIncrBy(normalized, increment);
+      return { result: res, mutated: res.some((v) => v !== null) };
+    });
+    if (results.some((v) => v !== null)) {
+      this.logAOF(['JSON.NUMINCRBY', key, normalized, increment.toString()]);
+    }
+    return results;
+  }
+
+  public jsonNumMultBy(
+    key: string,
+    path: string,
+    multiplier: number
+  ): Array<number | null> {
+    const normalized = normalizeJsonPath(path);
+    const results = this.mutateJsonDocument(key, (doc) => {
+      const res = doc.numMultBy(normalized, multiplier);
+      return { result: res, mutated: res.some((v) => v !== null) };
+    });
+    if (results.some((v) => v !== null)) {
+      this.logAOF(['JSON.NUMMULTBY', key, normalized, multiplier.toString()]);
+    }
+    return results;
+  }
+
+  public jsonToggle(key: string, path: string = '$'): Array<boolean | null> {
+    const normalized = normalizeJsonPath(path);
+    const results = this.mutateJsonDocument(key, (doc) => {
+      const res = doc.toggle(normalized);
+      return { result: res, mutated: res.some((v) => v !== null) };
+    });
+    if (results.some((v) => v !== null)) {
+      this.logAOF(['JSON.TOGGLE', key, normalized]);
+    }
+    return results;
+  }
+
+  public jsonStrAppend(
+    key: string,
+    path: string,
+    suffix: string
+  ): Array<number | null> {
+    const normalized = normalizeJsonPath(path);
+    const results = this.mutateJsonDocument(key, (doc) => {
+      const res = doc.strAppend(normalized, suffix);
+      return { result: res, mutated: res.some((v) => v !== null) };
+    });
+    if (results.some((v) => v !== null)) {
+      this.logAOF(['JSON.STRAPPEND', key, normalized, JSON.stringify(suffix)]);
+    }
+    return results;
+  }
+
+  public jsonStrLen(key: string, path: string = '$'): Array<number | null> | null {
+    return this.readJsonDocument(key, (doc) => doc.strLen(path));
+  }
+
+  public jsonArrAppend(
+    key: string,
+    path: string,
+    ...rawValues: Array<string | JsonValue>
+  ): Array<number | null> {
+    const parsedValues = rawValues.map((v) =>
+      typeof v === 'string' ? parseJsonValue(v) : v
+    );
+    const normalized = normalizeJsonPath(path);
+    const results = this.mutateJsonDocument(key, (doc) => {
+      const res = doc.arrAppend(normalized, ...parsedValues);
+      return {
+        result: res,
+        mutated: parsedValues.length > 0 && res.some((v) => v !== null),
+      };
+    });
+    if (parsedValues.length > 0 && results.some((v) => v !== null)) {
+      this.logAOF([
+        'JSON.ARRAPPEND',
+        key,
+        normalized,
+        ...parsedValues.map((v) => JSON.stringify(v)),
+      ]);
+    }
+    return results;
+  }
+
+  public jsonArrIndex(
+    key: string,
+    path: string,
+    rawValue: string | JsonValue,
+    start: number = 0,
+    stop: number = 0
+  ): Array<number | null> | null {
+    const parsedValue =
+      typeof rawValue === 'string' ? parseJsonValue(rawValue) : rawValue;
+    return this.readJsonDocument(key, (doc) =>
+      doc.arrIndex(path, parsedValue, start, stop)
+    );
+  }
+
+  public jsonArrInsert(
+    key: string,
+    path: string,
+    index: number,
+    ...rawValues: Array<string | JsonValue>
+  ): Array<number | null> {
+    const parsedValues = rawValues.map((v) =>
+      typeof v === 'string' ? parseJsonValue(v) : v
+    );
+    const normalized = normalizeJsonPath(path);
+    const results = this.mutateJsonDocument(key, (doc) => {
+      const res = doc.arrInsert(normalized, index, ...parsedValues);
+      return {
+        result: res,
+        mutated: parsedValues.length > 0 && res.some((v) => v !== null),
+      };
+    });
+    if (parsedValues.length > 0 && results.some((v) => v !== null)) {
+      this.logAOF([
+        'JSON.ARRINSERT',
+        key,
+        normalized,
+        index.toString(),
+        ...parsedValues.map((v) => JSON.stringify(v)),
+      ]);
+    }
+    return results;
+  }
+
+  public jsonArrLen(key: string, path: string = '$'): Array<number | null> | null {
+    return this.readJsonDocument(key, (doc) => doc.arrLen(path));
+  }
+
+  public jsonArrPop(
+    key: string,
+    path: string = '$',
+    index: number = -1
+  ): Array<JsonValue | undefined> | null {
+    const found = this.getJsonEntryOrNull(key);
+    if (!found) {
+      this.statsCounters.misses++;
+      return null;
+    }
+
+    const normalized = normalizeJsonPath(path);
+    const results = this.mutateJsonDocument(key, (doc) => {
+      const res = doc.arrPop(normalized, index);
+      return { result: res, mutated: res.some((v) => v !== undefined) };
+    });
+    if (results.some((v) => v !== undefined)) {
+      this.logAOF(['JSON.ARRPOP', key, normalized, index.toString()]);
+    }
+    return results;
+  }
+
+  public jsonArrTrim(
+    key: string,
+    path: string,
+    start: number,
+    stop: number
+  ): Array<number | null> {
+    const normalized = normalizeJsonPath(path);
+    const results = this.mutateJsonDocument(key, (doc) => {
+      const res = doc.arrTrim(normalized, start, stop);
+      return { result: res, mutated: res.some((v) => v !== null) };
+    });
+    if (results.some((v) => v !== null)) {
+      this.logAOF([
+        'JSON.ARRTRIM',
+        key,
+        normalized,
+        start.toString(),
+        stop.toString(),
+      ]);
+    }
+    return results;
+  }
+
+  public jsonObjKeys(key: string, path: string = '$'): Array<string[] | null> | null {
+    return this.readJsonDocument(key, (doc) => doc.objKeys(path));
+  }
+
+  public jsonObjLen(key: string, path: string = '$'): Array<number | null> | null {
+    return this.readJsonDocument(key, (doc) => doc.objLen(path));
   }
 }
