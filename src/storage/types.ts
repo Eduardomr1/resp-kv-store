@@ -8,8 +8,9 @@ import type { CuckooFilter } from './cuckoo.ts';
 import type { TopK } from './topk.ts';
 import type { TDigest } from './tdigest.ts';
 import type { TimeSeries } from './timeseries.ts';
+import type { JsonDocument } from './json.ts';
 
-export type RedisDataType = 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream' | 'MBbloom--' | 'CMSketch-' | 'Cuckoo---' | 'TopK-' | 'TDigest--' | 'TSDB-TYPE';
+export type RedisDataType = 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream' | 'MBbloom--' | 'CMSketch-' | 'Cuckoo---' | 'TopK-' | 'TDigest--' | 'TSDB-TYPE' | 'ReJSON-RL';
 
 export class WrongTypeError extends Error {
   constructor() {
@@ -79,6 +80,11 @@ export interface TimeSeriesData {
   value: TimeSeries;
 }
 
+export interface JsonData {
+  type: 'ReJSON-RL';
+  value: JsonDocument;
+}
+
 export type StorageData =
   | StringData
   | HashData
@@ -91,7 +97,8 @@ export type StorageData =
   | CuckooData
   | TopKData
   | TDigestData
-  | TimeSeriesData;
+  | TimeSeriesData
+  | JsonData;
 
 export interface StorageEntry {
   data: StorageData;

@@ -11,6 +11,7 @@ import { CuckooFilter } from './cuckoo.ts';
 import { TopK } from './topk.ts';
 import { TDigest } from './tdigest.ts';
 import { TimeSeries } from './timeseries.ts';
+import { JsonDocument } from './json.ts';
 import {
   RDB_MAGIC,
   RDB_VERSION,
@@ -33,6 +34,7 @@ import {
   RDB_MODULE_TOPK,
   RDB_MODULE_TDIGEST,
   RDB_MODULE_TIMESERIES,
+  RDB_MODULE_REJSON,
   RDBError,
   CorruptRDBError,
 } from './rdb_types.ts';
@@ -388,6 +390,12 @@ export function encodeValue(data: StorageData): { opcode: number; payload: Buffe
         payload: Buffer.concat([encodeString(RDB_MODULE_TIMESERIES), encodeString(data.value.toBinary())]),
       };
 
+    case 'ReJSON-RL':
+      return {
+        opcode: TYPE_MODULE_2,
+        payload: Buffer.concat([encodeString(RDB_MODULE_REJSON), encodeString(data.value.toBinary())]),
+      };
+
     default: {
       const _exhaustive: never = data;
       throw new RDBError(`Unsupported storage data type for RDB encoding: ${String((_exhaustive as any)?.type)}`);
@@ -478,6 +486,8 @@ export function decodeValue(
             return { type: 'TDigest--', value: TDigest.fromBinary(raw) };
           case RDB_MODULE_TIMESERIES:
             return { type: 'TSDB-TYPE', value: TimeSeries.fromBinary(raw) };
+          case RDB_MODULE_REJSON:
+            return { type: 'ReJSON-RL', value: JsonDocument.fromBinary(raw) };
           default:
             throw new CorruptRDBError(`Unknown RDB module type tag: '${moduleTag}'`);
         }
