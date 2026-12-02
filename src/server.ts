@@ -15,6 +15,11 @@ import {
   type TimeSeriesRangeOptions,
   type TimeSeriesMRangeOptions,
 } from './storage/timeseries.ts';
+import {
+  parseJsonValue,
+  type JsonFormatOptions,
+  type JsonSetOptions,
+} from './storage/json.ts';
 import { OOMError, type EvictionPolicy } from './eviction/types.ts';
 import { RDBEncoder } from './storage/rdb.ts';
 import { ReplicationManager } from './replication/manager.ts';
@@ -217,6 +222,9 @@ export class TCPServer {
     'TOPK.RESERVE', 'TOPK.ADD', 'TOPK.INCRBY',
     'TDIGEST.CREATE', 'TDIGEST.ADD', 'TDIGEST.RESET', 'TDIGEST.MERGE',
     'TS.CREATE', 'TS.ADD', 'TS.MADD', 'TS.INCRBY', 'TS.DECRBY',
+    'JSON.SET', 'JSON.DEL', 'JSON.FORGET', 'JSON.CLEAR',
+    'JSON.NUMINCRBY', 'JSON.NUMMULTBY', 'JSON.TOGGLE', 'JSON.STRAPPEND',
+    'JSON.ARRAPPEND', 'JSON.ARRINSERT', 'JSON.ARRPOP', 'JSON.ARRTRIM',
     'RESTORE'
   ]);
 
@@ -328,6 +336,58 @@ export class TCPServer {
     }
 
     return { options };
+  }
+
+  private handleJsonIntArrayRead(
+    args: RESPValue[],
+    commandName: string,
+    reader: (key: string, path: string) => Array<number | null> | null
+  ): Buffer {
+    this.lastCommandMutated = false;
+    if (args.length !== 2 && args.length !== 3) {
+      return RESPSerializer.encodeError(`wrong number of arguments for '${commandName.toLowerCase()}' command`);
+    }
+    const key = (args[1] as any).value.toString('utf8');
+    const path = args.length === 3 ? (args[2] as any).value.toString('utf8') : '$';
+    try {
+      const res = reader(key, path);
+      if (res === null) return RESP_CONSTANTS.NULL_BULK;
+      return RESPSerializer.encodeArray(res);
+    } catch (err: any) {
+      if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+      return RESPSerializer.encodeError(err.message);
+    }
+  }
+
+  private handleJsonNumberMutate(
+    args: RESPValue[],
+    commandName: string,
+    mutator: (key: string, path: string, operand: number) => Array<number | null>
+  ): Buffer {
+    if (args.length !== 4) {
+      this.lastCommandMutated = false;
+      return RESPSerializer.encodeError(`wrong number of arguments for '${commandName.toLowerCase()}' command`);
+    }
+    const key = (args[1] as any).value.toString('utf8');
+    const path = (args[2] as any).value.toString('utf8');
+    const operand = TCPServer.parseStrictFloat((args[3] as any).value.toString('utf8'));
+    if (operand === null) {
+      this.lastCommandMutated = false;
+      return RESPSerializer.encodeError('ERR value is not a valid finite float');
+    }
+    try {
+      const res = mutator(key, path, operand);
+      if (!res.some((v) => v !== null)) {
+        this.lastCommandMutated = false;
+      } else {
+        this.lastMutatedKeys = [key];
+      }
+      return RESPSerializer.encodeBulkString(JSON.stringify(res));
+    } catch (err: any) {
+      if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+      this.lastCommandMutated = false;
+      return RESPSerializer.encodeError(err.message);
+    }
   }
 
   private touchKeysForCommand(commandName: string, args: RESPValue[]): void {
@@ -3177,6 +3237,371 @@ export class TCPServer {
             return RESPSerializer.encodeError(err.message);
           }
         }
+
+        // =======================
+        // REDIS JSON (ReJSON-RL)
+        // =======================
+        case 'JSON.SET': {
+          if (args.length < 4 || args.length > 5) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.set' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = (args[2] as any).value.toString('utf8');
+          const rawJson = (args[3] as any).value.toString('utf8');
+          const opts: JsonSetOptions = {};
+          if (args.length === 5) {
+            const flag = (args[4] as any).value.toString('utf8').toUpperCase();
+            if (flag === 'NX') opts.nx = true;
+            else if (flag === 'XX') opts.xx = true;
+            else {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR syntax error');
+            }
+          }
+          try {
+            const updated = this.engine.jsonSet(key, path, rawJson, opts);
+            if (!updated) {
+              this.lastCommandMutated = false;
+              return RESP_CONSTANTS.NULL_BULK;
+            }
+            this.lastMutatedKeys = [key];
+            return RESP_CONSTANTS.OK;
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.GET': {
+          this.lastCommandMutated = false;
+          if (args.length < 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.get' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const format: JsonFormatOptions = {};
+          const paths: string[] = [];
+          for (let i = 2; i < args.length; i++) {
+            const token = (args[i] as any).value.toString('utf8');
+            const upper = token.toUpperCase();
+            if (upper === 'INDENT') {
+              if (i + 1 >= args.length) return RESPSerializer.encodeError('ERR syntax error');
+              format.indent = (args[++i] as any).value.toString('utf8');
+            } else if (upper === 'NEWLINE') {
+              if (i + 1 >= args.length) return RESPSerializer.encodeError('ERR syntax error');
+              format.newline = (args[++i] as any).value.toString('utf8');
+            } else if (upper === 'SPACE') {
+              if (i + 1 >= args.length) return RESPSerializer.encodeError('ERR syntax error');
+              format.space = (args[++i] as any).value.toString('utf8');
+            } else {
+              paths.push(token);
+            }
+          }
+          try {
+            const out = this.engine.jsonGet(key, paths, format);
+            if (out === null) return RESP_CONSTANTS.NULL_BULK;
+            return RESPSerializer.encodeBulkString(out);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.MGET': {
+          this.lastCommandMutated = false;
+          if (args.length < 3) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.mget' command");
+          }
+          const keys = args.slice(1, -1).map((a: any) => a.value.toString('utf8'));
+          const path = (args[args.length - 1] as any).value.toString('utf8');
+          try {
+            const results = this.engine.jsonMGet(keys, path);
+            return RESPSerializer.encodeArray(results);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.DEL':
+        case 'JSON.FORGET': {
+          if (args.length !== 2 && args.length !== 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(
+              `wrong number of arguments for '${commandName.toLowerCase()}' command`
+            );
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = args.length === 3 ? (args[2] as any).value.toString('utf8') : '$';
+          try {
+            const count = this.engine.jsonDel(key, path);
+            if (count === 0) this.lastCommandMutated = false;
+            else this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeInteger(count);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.CLEAR': {
+          if (args.length !== 2 && args.length !== 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.clear' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = args.length === 3 ? (args[2] as any).value.toString('utf8') : '$';
+          try {
+            const count = this.engine.jsonClear(key, path);
+            if (count === 0) this.lastCommandMutated = false;
+            else this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeInteger(count);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.TYPE': {
+          this.lastCommandMutated = false;
+          if (args.length !== 2 && args.length !== 3) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.type' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = args.length === 3 ? (args[2] as any).value.toString('utf8') : '$';
+          try {
+            const types = this.engine.jsonType(key, path);
+            if (types === null) return RESP_CONSTANTS.NULL_BULK;
+            return RESPSerializer.encodeArray(types);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.NUMINCRBY':
+          return this.handleJsonNumberMutate(args, commandName, (k, p, n) =>
+            this.engine.jsonNumIncrBy(k, p, n)
+          );
+
+        case 'JSON.NUMMULTBY':
+          return this.handleJsonNumberMutate(args, commandName, (k, p, n) =>
+            this.engine.jsonNumMultBy(k, p, n)
+          );
+
+        case 'JSON.TOGGLE': {
+          if (args.length !== 2 && args.length !== 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.toggle' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = args.length === 3 ? (args[2] as any).value.toString('utf8') : '$';
+          try {
+            const res = this.engine.jsonToggle(key, path);
+            if (!res.some((v) => v !== null)) this.lastCommandMutated = false;
+            else this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeArray(res.map((v) => (v === null ? null : v ? 1 : 0)));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.STRAPPEND': {
+          if (args.length !== 3 && args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.strappend' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = args.length === 4 ? (args[2] as any).value.toString('utf8') : '$';
+          const rawVal = (args.length === 4 ? (args[3] as any) : (args[2] as any)).value.toString('utf8');
+          let parsedSuffix: unknown;
+          try {
+            parsedSuffix = parseJsonValue(rawVal);
+          } catch (err: any) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+          if (typeof parsedSuffix !== 'string') {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('ERR value must be a JSON string');
+          }
+          try {
+            const res = this.engine.jsonStrAppend(key, path, parsedSuffix);
+            if (!res.some((v) => v !== null)) this.lastCommandMutated = false;
+            else this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeArray(res);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.STRLEN':
+          return this.handleJsonIntArrayRead(args, commandName, (k, p) =>
+            this.engine.jsonStrLen(k, p)
+          );
+
+        case 'JSON.ARRAPPEND': {
+          if (args.length < 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.arrappend' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = (args[2] as any).value.toString('utf8');
+          const values = args.slice(3).map((a: any) => a.value.toString('utf8'));
+          try {
+            const res = this.engine.jsonArrAppend(key, path, ...values);
+            if (!res.some((v) => v !== null)) this.lastCommandMutated = false;
+            else this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeArray(res);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.ARRINSERT': {
+          if (args.length < 5) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.arrinsert' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = (args[2] as any).value.toString('utf8');
+          const index = TCPServer.parseStrictInt((args[3] as any).value.toString('utf8'));
+          if (index === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('ERR value is not an integer or out of range');
+          }
+          const values = args.slice(4).map((a: any) => a.value.toString('utf8'));
+          try {
+            const res = this.engine.jsonArrInsert(key, path, index, ...values);
+            if (!res.some((v) => v !== null)) this.lastCommandMutated = false;
+            else this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeArray(res);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.ARRLEN':
+          return this.handleJsonIntArrayRead(args, commandName, (k, p) =>
+            this.engine.jsonArrLen(k, p)
+          );
+
+        case 'JSON.ARRPOP': {
+          if (args.length < 2 || args.length > 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.arrpop' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = args.length >= 3 ? (args[2] as any).value.toString('utf8') : '$';
+          const index =
+            args.length === 4 ? TCPServer.parseStrictInt((args[3] as any).value.toString('utf8')) : -1;
+          if (index === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('ERR value is not an integer or out of range');
+          }
+          try {
+            const popped = this.engine.jsonArrPop(key, path, index);
+            if (popped === null) {
+              this.lastCommandMutated = false;
+              return RESP_CONSTANTS.NULL_BULK;
+            }
+            if (!popped.some((v) => v !== undefined)) {
+              this.lastCommandMutated = false;
+            } else {
+              this.lastMutatedKeys = [key];
+            }
+            return RESPSerializer.encodeArray(
+              popped.map((v) => (v === undefined ? null : JSON.stringify(v)))
+            );
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.ARRINDEX': {
+          this.lastCommandMutated = false;
+          if (args.length < 4 || args.length > 6) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.arrindex' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = (args[2] as any).value.toString('utf8');
+          const rawVal = (args[3] as any).value.toString('utf8');
+          const start =
+            args.length >= 5 ? TCPServer.parseStrictInt((args[4] as any).value.toString('utf8')) : 0;
+          const stop =
+            args.length === 6 ? TCPServer.parseStrictInt((args[5] as any).value.toString('utf8')) : 0;
+          if (start === null || stop === null) {
+            return RESPSerializer.encodeError('ERR value is not an integer or out of range');
+          }
+          try {
+            const res = this.engine.jsonArrIndex(key, path, rawVal, start, stop);
+            if (res === null) return RESP_CONSTANTS.NULL_BULK;
+            return RESPSerializer.encodeArray(res);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.ARRTRIM': {
+          if (args.length !== 5) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.arrtrim' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = (args[2] as any).value.toString('utf8');
+          const start = TCPServer.parseStrictInt((args[3] as any).value.toString('utf8'));
+          const stop = TCPServer.parseStrictInt((args[4] as any).value.toString('utf8'));
+          if (start === null || stop === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('ERR value is not an integer or out of range');
+          }
+          try {
+            const res = this.engine.jsonArrTrim(key, path, start, stop);
+            if (!res.some((v) => v !== null)) this.lastCommandMutated = false;
+            else this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeArray(res);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.OBJKEYS': {
+          this.lastCommandMutated = false;
+          if (args.length !== 2 && args.length !== 3) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'json.objkeys' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const path = args.length === 3 ? (args[2] as any).value.toString('utf8') : '$';
+          try {
+            const res = this.engine.jsonObjKeys(key, path);
+            if (res === null) return RESP_CONSTANTS.NULL_BULK;
+            return RESPSerializer.encodeArray(res as any);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'JSON.OBJLEN':
+          return this.handleJsonIntArrayRead(args, commandName, (k, p) =>
+            this.engine.jsonObjLen(k, p)
+          );
 
         // =======================
         // KEY & DB MANAGEMENT
