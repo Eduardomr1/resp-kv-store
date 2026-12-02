@@ -1,3 +1,9 @@
+import { Buffer } from 'node:buffer';
+
+const JSON_BINARY_MAGIC = 'RJSN';
+const JSON_BINARY_VERSION = 1;
+const JSON_BINARY_HEADER_BYTES = 10;
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
@@ -851,5 +857,325 @@ export class JsonDocument {
   public type(path: string = '$'): JsonTypeName[] {
     const { targets } = this.resolve(path);
     return targets.map((t) => getJsonType(t.value));
+  }
+
+  private applyNumericOp(
+    path: string,
+    operand: number,
+    op: (current: number, operand: number) => number
+  ): Array<number | null> {
+    if (!Number.isFinite(operand)) {
+      throw new Error('ERR value is not a valid finite float');
+    }
+
+    const { targets } = this.resolve(path);
+    const computed: Array<{ target: PathTarget; next: number } | null> = [];
+
+    // Pre-validate all numeric updates before mutating so overflow is atomic
+    for (const t of targets) {
+      if (typeof t.value === 'number') {
+        const next = op(t.value, operand);
+        if (!Number.isFinite(next)) {
+          throw new Error('ERR result is not a finite number');
+        }
+        computed.push({ target: t, next });
+      } else {
+        computed.push(null);
+      }
+    }
+
+    const results: Array<number | null> = [];
+    let mutated = false;
+    for (const item of computed) {
+      if (item === null) {
+        results.push(null);
+      } else {
+        this.replaceTargetValue(item.target, item.next);
+        results.push(item.next);
+        mutated = true;
+      }
+    }
+
+    if (mutated) this.refreshByteSize();
+    return results;
+  }
+
+  public numIncrBy(path: string, increment: number): Array<number | null> {
+    return this.applyNumericOp(path, increment, (cur, inc) => cur + inc);
+  }
+
+  public numMultBy(path: string, multiplier: number): Array<number | null> {
+    return this.applyNumericOp(path, multiplier, (cur, mul) => cur * mul);
+  }
+
+  public toggle(path: string = '$'): Array<boolean | null> {
+    const { targets } = this.resolve(path);
+    const results: Array<boolean | null> = [];
+    let mutated = false;
+
+    for (const t of targets) {
+      if (typeof t.value === 'boolean') {
+        const next = !t.value;
+        this.replaceTargetValue(t, next);
+        results.push(next);
+        mutated = true;
+      } else {
+        results.push(null);
+      }
+    }
+
+    if (mutated) this.refreshByteSize();
+    return results;
+  }
+
+  public strAppend(path: string = '$', suffix: string): Array<number | null> {
+    const { targets } = this.resolve(path);
+    const results: Array<number | null> = [];
+    let mutated = false;
+
+    for (const t of targets) {
+      if (typeof t.value === 'string') {
+        const next = t.value + suffix;
+        this.replaceTargetValue(t, next);
+        results.push(next.length);
+        mutated = true;
+      } else {
+        results.push(null);
+      }
+    }
+
+    if (mutated) this.refreshByteSize();
+    return results;
+  }
+
+  public strLen(path: string = '$'): Array<number | null> {
+    const { targets } = this.resolve(path);
+    return targets.map((t) => (typeof t.value === 'string' ? t.value.length : null));
+  }
+
+  public arrAppend(path: string, ...values: JsonValue[]): Array<number | null> {
+    const { targets } = this.resolve(path);
+    const results: Array<number | null> = [];
+    let mutated = false;
+
+    for (const t of targets) {
+      if (Array.isArray(t.value)) {
+        for (const v of values) {
+          t.value.push(deepCloneJson(v));
+        }
+        results.push(t.value.length);
+        if (values.length > 0) mutated = true;
+      } else {
+        results.push(null);
+      }
+    }
+
+    if (mutated) this.refreshByteSize();
+    return results;
+  }
+
+  public arrIndex(
+    path: string,
+    value: JsonValue,
+    start: number = 0,
+    stop: number = 0
+  ): Array<number | null> {
+    if (!Number.isInteger(start) || !Number.isInteger(stop)) {
+      throw new Error('ERR value is not an integer or out of range');
+    }
+
+    const { targets } = this.resolve(path);
+    return targets.map((t) => {
+      if (!Array.isArray(t.value)) return null;
+      const arr = t.value;
+      const len = arr.length;
+      if (len === 0) return -1;
+
+      const from = start < 0 ? Math.max(0, len + start) : Math.min(start, len);
+      const to =
+        stop === 0 ? len : stop < 0 ? Math.max(0, len + stop) : Math.min(stop, len);
+
+      for (let i = from; i < to; i++) {
+        if (jsonDeepEqual(arr[i]!, value)) {
+          return i;
+        }
+      }
+      return -1;
+    });
+  }
+
+  public arrInsert(path: string, index: number, ...values: JsonValue[]): Array<number | null> {
+    if (!Number.isInteger(index)) {
+      throw new Error('ERR value is not an integer or out of range');
+    }
+
+    const { targets } = this.resolve(path);
+    const plans: Array<{ arr: JsonValue[]; insertAt: number } | null> = [];
+
+    for (const t of targets) {
+      if (!Array.isArray(t.value)) {
+        plans.push(null);
+        continue;
+      }
+      const arr = t.value;
+      const insertAt = index < 0 ? arr.length + index : index;
+      if (insertAt < 0 || insertAt > arr.length) {
+        throw new Error('ERR index out of range');
+      }
+      plans.push({ arr, insertAt });
+    }
+
+    const results: Array<number | null> = [];
+    let mutated = false;
+    for (const plan of plans) {
+      if (plan === null) {
+        results.push(null);
+      } else {
+        const cloned = values.map((v) => deepCloneJson(v));
+        plan.arr.splice(plan.insertAt, 0, ...cloned);
+        results.push(plan.arr.length);
+        if (cloned.length > 0) mutated = true;
+      }
+    }
+
+    if (mutated) this.refreshByteSize();
+    return results;
+  }
+
+  public arrLen(path: string = '$'): Array<number | null> {
+    const { targets } = this.resolve(path);
+    return targets.map((t) => (Array.isArray(t.value) ? t.value.length : null));
+  }
+
+  public arrPop(path: string = '$', index: number = -1): Array<JsonValue | undefined> {
+    if (!Number.isInteger(index)) {
+      throw new Error('ERR value is not an integer or out of range');
+    }
+
+    const { targets } = this.resolve(path);
+    const results: Array<JsonValue | undefined> = [];
+    let mutated = false;
+
+    for (const t of targets) {
+      if (!Array.isArray(t.value) || t.value.length === 0) {
+        results.push(undefined);
+        continue;
+      }
+      const arr = t.value;
+      let idx = index < 0 ? arr.length + index : index;
+      if (idx < 0) idx = 0;
+      if (idx >= arr.length) idx = arr.length - 1;
+      const [popped] = arr.splice(idx, 1);
+      results.push(popped);
+      mutated = true;
+    }
+
+    if (mutated) this.refreshByteSize();
+    return results;
+  }
+
+  public arrTrim(path: string, start: number, stop: number): Array<number | null> {
+    if (!Number.isInteger(start) || !Number.isInteger(stop)) {
+      throw new Error('ERR value is not an integer or out of range');
+    }
+
+    const { targets } = this.resolve(path);
+    const results: Array<number | null> = [];
+    let mutated = false;
+
+    for (const t of targets) {
+      if (!Array.isArray(t.value)) {
+        results.push(null);
+        continue;
+      }
+      const arr = t.value;
+      const len = arr.length;
+      if (len === 0) {
+        results.push(0);
+        continue;
+      }
+
+      const s = start < 0 ? Math.max(0, len + start) : start;
+      const e = stop < 0 ? len + stop : Math.min(stop, len - 1);
+
+      if (s > e || s >= len || e < 0) {
+        arr.length = 0;
+        mutated = true;
+        results.push(0);
+      } else {
+        if (s > 0 || e < len - 1) {
+          const kept = arr.slice(s, e + 1);
+          arr.splice(0, len, ...kept);
+          mutated = true;
+        }
+        results.push(arr.length);
+      }
+    }
+
+    if (mutated) this.refreshByteSize();
+    return results;
+  }
+
+  public objKeys(path: string = '$'): Array<string[] | null> {
+    const { targets } = this.resolve(path);
+    return targets.map((t) => (isJsonObject(t.value) ? Object.keys(t.value) : null));
+  }
+
+  public objLen(path: string = '$'): Array<number | null> {
+    const { targets } = this.resolve(path);
+    return targets.map((t) => (isJsonObject(t.value) ? Object.keys(t.value).length : null));
+  }
+
+  /**
+   * Serializes the document into a compact framed UTF-8 binary payload:
+   * [4B magic 'RJSN'][1B version=1][1B flags=0][4B uint32LE payloadLen][UTF-8 JSON]
+   */
+  public serialize(): Buffer {
+    const jsonBytes = Buffer.from(JSON.stringify(this.data), 'utf8');
+    const out = Buffer.allocUnsafe(JSON_BINARY_HEADER_BYTES + jsonBytes.length);
+    out.write(JSON_BINARY_MAGIC, 0, 4, 'ascii');
+    out[4] = JSON_BINARY_VERSION;
+    out[5] = 0;
+    out.writeUInt32LE(jsonBytes.length, 6);
+    jsonBytes.copy(out, JSON_BINARY_HEADER_BYTES);
+    return out;
+  }
+
+  public toBinary(): Buffer {
+    return this.serialize();
+  }
+
+  public static deserialize(buf: Buffer): JsonDocument {
+    if (!Buffer.isBuffer(buf) || buf.length < JSON_BINARY_HEADER_BYTES) {
+      throw new Error('Invalid JsonDocument binary payload: buffer too short');
+    }
+
+    const magic = buf.toString('ascii', 0, 4);
+    if (magic !== JSON_BINARY_MAGIC) {
+      throw new Error(`Invalid JsonDocument binary payload: bad magic '${magic}'`);
+    }
+
+    const version = buf[4];
+    if (version !== JSON_BINARY_VERSION) {
+      throw new Error(`Unsupported JsonDocument binary version: ${version}`);
+    }
+
+    if (buf[5] !== 0) {
+      throw new Error(`Invalid JsonDocument binary payload: unsupported flags ${buf[5]}`);
+    }
+
+    const payloadLen = buf.readUInt32LE(6);
+    if (JSON_BINARY_HEADER_BYTES + payloadLen !== buf.length) {
+      throw new Error(
+        `Invalid JsonDocument binary payload: length mismatch (expected ${JSON_BINARY_HEADER_BYTES + payloadLen}, got ${buf.length})`
+      );
+    }
+
+    const rawJson = buf.toString('utf8', JSON_BINARY_HEADER_BYTES, buf.length);
+    return JsonDocument.fromJSON(rawJson);
+  }
+
+  public static fromBinary(buf: Buffer): JsonDocument {
+    return JsonDocument.deserialize(buf);
   }
 }
