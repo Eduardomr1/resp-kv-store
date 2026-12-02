@@ -21,6 +21,11 @@ export class AOFManager {
   public open(): void {
     if (this.fd !== null) return;
 
+    const dir = path.dirname(this.filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
     // Open file in append/read mode, creating if it doesn't exist
     this.fd = fs.openSync(this.filePath, 'a+');
 
@@ -81,7 +86,8 @@ export class AOFManager {
   }
 
   /**
-   * Replays commands from AOF file into the storage engine upon boot.
+   * Replays commands from AOF file into the storage engine upon boot,
+   * including polymorphic core types, modules, TimeSeries, and ReJSON-RL (JSON.*).
    */
   public recover(engine: StorageEngine): void {
     if (!fs.existsSync(this.filePath)) return;
@@ -117,13 +123,14 @@ export class AOFManager {
 
   /**
    * Compaction / AOF Rewrite:
-   * Generates a minimal snapshot of current in-memory state and atomically replaces the log file.
+   * Generates a minimal snapshot of current in-memory state (including compacted
+   * JSON.SET snapshots for ReJSON-RL keys) and atomically replaces the log file.
    */
   public async rewrite(engine: StorageEngine): Promise<void> {
     if (this.isRewriting) return;
     this.isRewriting = true;
 
-    const tmpPath = `${this.filePath}.tmp.${Date.now()}`;
+    const tmpPath = `${this.filePath}.tmp.${Date.now()}.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
     const tmpFd = fs.openSync(tmpPath, 'w');
 
     try {

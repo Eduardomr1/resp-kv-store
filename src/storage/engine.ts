@@ -2318,6 +2318,68 @@ export class StorageEngine {
       } else {
         this.tsDecrBy(key, delta, opts);
       }
+    } else if (cmd === 'JSON.SET' && args.length >= 4) {
+      const key = args[1].toString('utf8');
+      const path = args[2].toString('utf8');
+      const val = args[3].toString('utf8');
+      const opts: JsonSetOptions = {};
+      if (args.length >= 5) {
+        const flag = args[4].toString('utf8').toUpperCase();
+        if (flag === 'NX') opts.nx = true;
+        else if (flag === 'XX') opts.xx = true;
+      }
+      this.jsonSet(key, path, val, opts);
+    } else if ((cmd === 'JSON.DEL' || cmd === 'JSON.FORGET') && args.length >= 2) {
+      const key = args[1].toString('utf8');
+      const path = args.length >= 3 ? args[2].toString('utf8') : '$';
+      this.jsonDel(key, path);
+    } else if (cmd === 'JSON.CLEAR' && args.length >= 2) {
+      const key = args[1].toString('utf8');
+      const path = args.length >= 3 ? args[2].toString('utf8') : '$';
+      this.jsonClear(key, path);
+    } else if ((cmd === 'JSON.NUMINCRBY' || cmd === 'JSON.NUMMULTBY') && args.length >= 4) {
+      const key = args[1].toString('utf8');
+      const path = args[2].toString('utf8');
+      const operand = Number(args[3].toString('utf8'));
+      if (cmd === 'JSON.NUMINCRBY') {
+        this.jsonNumIncrBy(key, path, operand);
+      } else {
+        this.jsonNumMultBy(key, path, operand);
+      }
+    } else if (cmd === 'JSON.TOGGLE' && args.length >= 2) {
+      const key = args[1].toString('utf8');
+      const path = args.length >= 3 ? args[2].toString('utf8') : '$';
+      this.jsonToggle(key, path);
+    } else if (cmd === 'JSON.STRAPPEND' && args.length >= 3) {
+      const key = args[1].toString('utf8');
+      const path = args.length >= 4 ? args[2].toString('utf8') : '$';
+      const rawSuffix = (args.length >= 4 ? args[3] : args[2]).toString('utf8');
+      const parsed = parseJsonValue(rawSuffix);
+      if (typeof parsed === 'string') {
+        this.jsonStrAppend(key, path, parsed);
+      }
+    } else if (cmd === 'JSON.ARRAPPEND' && args.length >= 4) {
+      const key = args[1].toString('utf8');
+      const path = args[2].toString('utf8');
+      const vals = args.slice(3).map((b) => b.toString('utf8'));
+      this.jsonArrAppend(key, path, ...vals);
+    } else if (cmd === 'JSON.ARRINSERT' && args.length >= 5) {
+      const key = args[1].toString('utf8');
+      const path = args[2].toString('utf8');
+      const index = parseInt(args[3].toString('utf8'), 10);
+      const vals = args.slice(4).map((b) => b.toString('utf8'));
+      this.jsonArrInsert(key, path, index, ...vals);
+    } else if (cmd === 'JSON.ARRPOP' && args.length >= 2) {
+      const key = args[1].toString('utf8');
+      const path = args.length >= 3 ? args[2].toString('utf8') : '$';
+      const index = args.length >= 4 ? parseInt(args[3].toString('utf8'), 10) : -1;
+      this.jsonArrPop(key, path, index);
+    } else if (cmd === 'JSON.ARRTRIM' && args.length >= 5) {
+      const key = args[1].toString('utf8');
+      const path = args[2].toString('utf8');
+      const start = parseInt(args[3].toString('utf8'), 10);
+      const stop = parseInt(args[4].toString('utf8'), 10);
+      this.jsonArrTrim(key, path, start, stop);
     } else if (cmd === 'RESTORE' && args.length >= 4) {
       const key = args[1].toString('utf8');
       const ttlMs = Number(args[2].toString('utf8'));
@@ -2397,6 +2459,12 @@ export class StorageEngine {
         case 'TSDB-TYPE': {
           const dumped = RDBEncoder.dumpValue(entry.data);
           commands.push(['RESTORE', key, '0', dumped, 'REPLACE']);
+          break;
+        }
+
+        case 'ReJSON-RL': {
+          const doc = entry.data.value as JsonDocument;
+          commands.push(['JSON.SET', key, '$', doc.toJsonString()]);
           break;
         }
 
