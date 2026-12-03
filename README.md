@@ -35,6 +35,8 @@ Diseñado con estándares de **Systems & Backend Core Engineering**: seguridad b
 |  - String (Buffer)                      - Hash (Map<string, Buffer>)              |
 |  - List (Buffer[] + BlockingManager)    - Set (Set<string>)                       |
 |  - Sorted Set (Probabilistic SkipList, p=0.25, MaxLevel=16)                       |
+|  - TimeSeries (TSDB-TYPE) & Streams     - RedisJSON (ReJSON-RL + JSONPath)        |
+|  - Probabilistic Modules (Bloom, CMS, Cuckoo, TopK, T-Digest, HyperLogLog)        |
 +-----------------------------------------+-----------------------------------------+
         |                                 |                                 |
         v                                 v                                 v
@@ -111,13 +113,13 @@ Diseñado con estándares de **Systems & Backend Core Engineering**: seguridad b
 - **AOF (Append-Only File)**:
   - Registro de transacciones Write-Ahead Log serializado en formato nativo RESP.
   - Políticas de sincronización configurables: `always` (fsync por comando), `everysec` (flush asíncrono cada segundo), y `no` (delegado al OS).
-  - Reescritura atómica en segundo plano (`BGREWRITEAOF`) mediante archivo temporal y renombrado atómico para compactación, preservando también estructuras probabilísticas (`MBbloom--`, `CMSketch-`, `Cuckoo---`, `TopK-`, `TDigest--`), series temporales (`TSDB-TYPE`) y `Streams` sin pérdida de estado.
-  - Replay automático al reiniciar el servidor (incluyendo comandos `RESTORE` binarios).
-- **RDB (Snapshot Binario `REDIS0011` para los 12 tipos de datos)**:
+  - Reescritura atómica en segundo plano (`BGREWRITEAOF`) mediante archivo temporal y renombrado atómico para compactación, preservando también estructuras probabilísticas (`MBbloom--`, `CMSketch-`, `Cuckoo---`, `TopK-`, `TDigest--`), series temporales (`TSDB-TYPE`), documentos JSON (`ReJSON-RL` compactados a `JSON.SET`) y `Streams` sin pérdida de estado.
+  - Replay automático al reiniciar el servidor (incluyendo comandos `JSON.*` y `RESTORE` binarios).
+- **RDB (Snapshot Binario `REDIS0011` para los 13 tipos de datos)**:
   - Volcado binario compacto con prefijos de longitud y soporte exhaustivo para:
     - Tipos base (`0x00`..`0x04`): Strings, Lists, Sets, Sorted Sets y Hashes.
     - Streams (`0x0F` / `TYPE_STREAM`): preservando entradas binarias y el `lastId` exacto incluso tras recorte `MAXLEN 0`.
-    - Módulos Probabilísticos y Analíticos (`0x07` / `TYPE_MODULE_2`): codecs binarios deterministas versionados para `MBbloom--` (Bloom Filter), `CMSketch-` (Count-Min Sketch), `Cuckoo---` (Cuckoo Filter), `TopK-` (HeavyKeeper + Min-Heap), `TDigest--` (Streaming Quantile Estimator) y `TSDB-TYPE` (RedisTimeSeries con compresión Delta-of-Delta + ZigZag LEB128 varint), con validación de cotas previa a la asignación de memoria.
+    - Módulos Probabilísticos, Analíticos y Documentales (`0x07` / `TYPE_MODULE_2`): codecs binarios deterministas versionados para `MBbloom--` (Bloom Filter), `CMSketch-` (Count-Min Sketch), `Cuckoo---` (Cuckoo Filter), `TopK-` (HeavyKeeper + Min-Heap), `TDigest--` (Streaming Quantile Estimator), `TSDB-TYPE` (RedisTimeSeries con compresión Delta-of-Delta + ZigZag LEB128 varint) y `ReJSON-RL` (RedisJSON con payload UTF-8 enmarcado y validación estricta de longitud), con validación de cotas previa a la asignación de memoria.
   - Expiraciones en milisegundos (`0xFC`) libres de opcodes huérfanos, descarte automático de claves expiradas en carga e integridad asegurada mediante checksum de 64 bits (CRC64).
   - Operaciones síncronas (`SAVE`) y no bloqueantes en background (`BGSAVE`).
 - **Migración y Serialización por Clave (`DUMP` / `RESTORE`)**:
@@ -287,9 +289,21 @@ Diseñado con estándares de **Systems & Backend Core Engineering**: seguridad b
   - `TS.MRANGE from to [COUNT count] [ALIGN align] [AGGREGATION type bucketDuration] [WITHLABELS | SELECTED_LABELS label ...] FILTER filter [filter ...]`: Consulta multi-serie por filtros de etiquetas con proyección de etiquetas y agregaciones.
   - `TS.INFO key`: Retorna metadatos completos (`totalSamples`, `memoryUsage`, `firstTimestamp`, `lastTimestamp`, `retentionTime`, `duplicatePolicy`, `labels`).
 
-### 23. Diagnóstico de Memoria y Codificación
+### 23. RedisJSON (`JSON.*` / `ReJSON-RL`): Almacén de Documentos JSON con JSONPath
+- Motor de documentos JSON en memoria con navegación **JSONPath normalizada (`$`)** sobre rutas con notación punto y corchetes (`$.user.tags[0]`, `$.items[-1]`, `$.items[0:2]`, `$..price`), protección contra contaminación de prototipos (`__proto__`) y reversión atómica ante errores de desbordamiento o `OOM` (`maxmemory`).
+- **Serialización Binaria Versionada & Persistencia Dual**:
+  - Codificación binaria compacta `RJSN` (`toBinary`/`fromBinary`) integrada en `TYPE_MODULE_2` (`ReJSON-RL`) para snapshots RDB v11 y `DUMP`/`RESTORE`, además de replay completo de mutaciones `JSON.*` en AOF y compactación directa a `JSON.SET key $ <json>` en `BGREWRITEAOF`.
+- Comandos soportados:
+  - `JSON.SET key path value [NX | XX]` / `JSON.GET key [INDENT s] [NEWLINE s] [SPACE s] [path ...]` / `JSON.MGET key [key ...] path`: Creación, actualización condicional, consulta recursiva y formateo JSON.
+  - `JSON.DEL key [path]` (alias `JSON.FORGET`) / `JSON.CLEAR key [path]` / `JSON.TYPE key [path]`: Eliminación de subrutas o clave raíz, limpieza idempotente de contenedores/números e inspección de tipos (`object`, `array`, `string`, `integer`, `number`, `boolean`, `null`).
+  - `JSON.NUMINCRBY key path value` / `JSON.NUMMULTBY key path value` / `JSON.TOGGLE key [path]`: Aritmética atómica con verificación de finitud e inversión booleana.
+  - `JSON.STRAPPEND key [path] value` / `JSON.STRLEN key [path]`: Concatenación y longitud de cadenas JSON.
+  - `JSON.ARRAPPEND key path value ...` / `JSON.ARRINSERT key path index value ...` / `JSON.ARRLEN key [path]` / `JSON.ARRPOP key [path [index]]` / `JSON.ARRINDEX key path value [start [stop]]` / `JSON.ARRTRIM key path start stop`: Manipulación completa de arrays con indexación negativa y comparación estructural profunda.
+  - `JSON.OBJKEYS key [path]` / `JSON.OBJLEN key [path]`: Inspección de llaves y cardinalidad de objetos JSON.
+
+### 24. Diagnóstico de Memoria y Codificación
 - `MEMORY USAGE key`: Estimación de memoria en bytes consumida por una clave y su estructura interna.
-- `OBJECT ENCODING key`: Retorna el tipo de representación interna en memoria (`embstr`, `raw`, `hashtable`, `skiplist`, `quicklist`, `bloomfilter`, `count-min-sketch`, `cuckoofilter`, `topk`, `tdigest`, `timeseries`).
+- `OBJECT ENCODING key`: Retorna el tipo de representación interna en memoria (`embstr`, `raw`, `hashtable`, `skiplist`, `quicklist`, `bloomfilter`, `count-min-sketch`, `cuckoofilter`, `topk`, `tdigest`, `timeseries`, `rejson-rl`).
 - `DBSIZE`: Retorna el número total de claves presentes en la base de datos.
 
 ---
@@ -413,6 +427,20 @@ redis-cli -p 6379 TS.QUERYINDEX metric=temp region=us-east
 redis-cli -p 6379 TS.MRANGE - + WITHLABELS FILTER metric=temp
 # Salida: 1) 1) "sensor:temp:1"  2) 1) 1) "metric" 2) "temp" ...
 
+# RedisJSON (ReJSON-RL + JSONPath)
+redis-cli -p 6379 JSON.SET user:1 $ '{"name":"Ada","tags":["sys","net"],"items":[{"price":10},{"price":25}],"active":true}'
+# Salida: OK
+redis-cli -p 6379 JSON.GET user:1 $.tags[0] $.items[-1].price
+# Salida: "{\"$.tags[0]\":[\"sys\"],\"$.items[-1].price\":[25]}"
+redis-cli -p 6379 JSON.NUMINCRBY user:1 '$..price' 5
+# Salida: "[15,30]"
+redis-cli -p 6379 JSON.ARRAPPEND user:1 $.tags '"resp"'
+# Salida: 1) (integer) 3
+redis-cli -p 6379 JSON.OBJKEYS user:1 $
+# Salida: 1) 1) "name" 2) "tags" 3) "items" 4) "active"
+redis-cli -p 6379 JSON.TOGGLE user:1 $.active
+# Salida: 1) (integer) 0
+
 # Serialización binaria por clave (DUMP / RESTORE) y snapshot RDB
 redis-cli -p 6379 DUMP trending_endpoints
 redis-cli -p 6379 RESTORE trending_endpoints_backup 60000 "<payload-binario>" REPLACE
@@ -425,7 +453,7 @@ redis-cli -p 6379 INFO
 
 ## 🧪 Pruebas Unitarias y de Integración
 
-El proyecto incluye 27 archivos de pruebas (38 suites) con **207 pruebas automatizadas** que cubren todas las ramas del sistema:
+El proyecto incluye 28 archivos de pruebas (42 suites) con **217 pruebas automatizadas** que cubren todas las ramas del sistema:
 
 ```bash
 npm test
@@ -457,8 +485,9 @@ npm test
 23. `tests/rdb_extended.test.ts`: Codecs binarios deterministas, snapshots RDB v11 para `TYPE_STREAM` y `TYPE_MODULE_2` (`BloomFilter`, `CountMinSketch`, `CuckooFilter`, `TopK`), detección de corrupción/opcodes huérfanos, comandos `DUMP`/`RESTORE` (con `REPLACE`, `ABSTTL`, `-BUSYKEY`, rollback OOM, `WATCH` OCC), compactación AOF probabilística y replicación TCP en vivo.
 24. `tests/tdigest.test.ts`: T-Digest Streaming Quantile Estimator (escala $k_1$, precisión en colas p99/p99.9 con memoria acotada, `CDF`/`RANK`/`BYRANK`/`TRIMMED_MEAN`/`MERGE`, serialización binaria, ciclo de vida en `StorageEngine`, persistencia RDB/DUMP/RESTORE/AOF y suite completa `TDIGEST.*` sobre socket TCP en vivo).
 25. `tests/timeseries.test.ts`: RedisTimeSeries (`TSDB-TYPE`): ventana de retención, 6 políticas de duplicados, 8 agregaciones por bucket y modos `ALIGN`, filtros e índice secundario de etiquetas, serialización binaria Delta-of-Delta varint, ciclo de vida en `StorageEngine`, persistencia RDB/DUMP/RESTORE/AOF y suite completa `TS.*` sobre socket TCP en vivo.
+26. `tests/json.test.ts`: RedisJSON (`ReJSON-RL`): resolución JSONPath normalizada (`$`, punto/corchetes, índices negativos, slices, uniones, descenso recursivo `$..`), operaciones sobre números/booleanos/strings/arrays/objetos, codec binario `RJSN`, ciclo de vida en `StorageEngine` con `OOMError` rollback, persistencia RDB/DUMP/RESTORE/AOF y suite completa `JSON.*` sobre socket TCP en vivo con transacciones OCC.
 
-**Resultado de ejecución**: `207 pass, 0 fail (100% éxito)`.
+**Resultado de ejecución**: `217 pass, 0 fail (100% éxito)`.
 
 ---
 
@@ -519,6 +548,7 @@ resp-kv-store/
 │   │   ├── engine.ts            # Motor de almacenamiento polimórfico y TTL
 │   │   ├── geo.ts               # Indexación geoespacial con codificación Geohash 52-bit
 │   │   ├── hll.ts               # HyperLogLog de 16,384 registros y media armónica
+│   │   ├── json.ts              # RedisJSON (ReJSON-RL) con JSONPath, mutaciones atómicas y codec binario
 │   │   ├── rdb.ts               # Encoder/Decoder RDB v11 (core, TYPE_STREAM, TYPE_MODULE_2) y DUMP/RESTORE
 │   │   ├── rdb_types.ts         # Constantes, opcodes RDB v11 y etiquetas de módulos probabilísticos
 │   │   ├── skiplist.ts
@@ -532,7 +562,7 @@ resp-kv-store/
 │   └── transactions/            # Engine de transacciones MULTI/EXEC y bloqueo optimista WATCH
 │       ├── manager.ts
 │       └── types.ts
-├── tests/                       # 27 archivos de pruebas unitarias y de integración (207 tests)
+├── tests/                       # 28 archivos de pruebas unitarias y de integración (217 tests)
 ├── package.json
 └── tsconfig.json
 ```
