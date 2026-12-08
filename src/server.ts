@@ -23,7 +23,8 @@ import {
 import { OOMError, type EvictionPolicy } from './eviction/types.ts';
 import { RDBEncoder } from './storage/rdb.ts';
 import { ReplicationManager } from './replication/manager.ts';
-import { PubSubHub } from './pubsub/hub.ts';
+import { PubSubHub, globToRegex } from './pubsub/hub.ts';
+import { KeyspaceNotifier, parseKeyspaceFlags } from './pubsub/keyspace.ts';
 import { TransactionManager, TransactionSession } from './transactions/manager.ts';
 import { BlockingManager } from './blocking/manager.ts';
 import { SlowlogManager } from './telemetry/slowlog.ts';
@@ -34,6 +35,8 @@ export interface ServerOptions {
   engine?: StorageEngine;
   replication?: ReplicationManager;
   pubsub?: PubSubHub;
+  keyspaceNotifier?: KeyspaceNotifier;
+  notifyKeyspaceEvents?: string;
   transactions?: TransactionManager;
   blocking?: BlockingManager;
   slowlog?: SlowlogManager;
@@ -45,6 +48,7 @@ export class TCPServer {
   private engine: StorageEngine;
   private replication: ReplicationManager;
   private pubsub: PubSubHub;
+  private keyspaceNotifier: KeyspaceNotifier;
   private transactions: TransactionManager;
   private blocking: BlockingManager;
   private slowlog: SlowlogManager;
@@ -63,6 +67,18 @@ export class TCPServer {
     this.rdbFilePath = options.rdbFilePath ?? './dump.rdb';
     this.engine = options.engine ?? new StorageEngine();
     this.pubsub = options.pubsub ?? new PubSubHub();
+    if (options.keyspaceNotifier) {
+      this.keyspaceNotifier = options.keyspaceNotifier;
+    } else if (options.notifyKeyspaceEvents !== undefined) {
+      this.keyspaceNotifier = new KeyspaceNotifier(this.pubsub, options.notifyKeyspaceEvents);
+    } else {
+      const existingNotifier = this.engine.getKeyspaceNotifier();
+      this.keyspaceNotifier =
+        existingNotifier && (!options.pubsub || existingNotifier.getPubSub() === this.pubsub)
+          ? existingNotifier
+          : new KeyspaceNotifier(this.pubsub, '');
+    }
+    this.engine.setKeyspaceNotifier(this.keyspaceNotifier);
     this.transactions = options.transactions ?? new TransactionManager();
     this.blocking = options.blocking ?? new BlockingManager({ storage: this.engine });
     this.slowlog = options.slowlog ?? new SlowlogManager();
@@ -89,6 +105,10 @@ export class TCPServer {
 
   public getPubSub(): PubSubHub {
     return this.pubsub;
+  }
+
+  public getKeyspaceNotifier(): KeyspaceNotifier {
+    return this.keyspaceNotifier;
   }
 
   public getTransactions(): TransactionManager {
@@ -3843,31 +3863,74 @@ export class TCPServer {
             return RESPSerializer.encodeError("wrong number of arguments for 'config' command");
           }
           const subCmd = (args[1] as any).value?.toString('utf8').toUpperCase() ?? '';
-          if (subCmd === 'GET' && args.length >= 3) {
-            const param = (args[2] as any).value?.toString('utf8').toLowerCase() ?? '';
-            if (param === 'maxmemory') {
-              return RESPSerializer.encodeArray([
-                Buffer.from('maxmemory'),
-                Buffer.from(this.engine.getMemoryGovernor().getMaxMemory().toString()),
-              ]);
-            } else if (param === 'maxmemory-policy') {
-              return RESPSerializer.encodeArray([
-                Buffer.from('maxmemory-policy'),
-                Buffer.from(this.engine.getMemoryGovernor().getPolicy()),
-              ]);
+          if (subCmd === 'GET') {
+            if (args.length < 3) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'config|get' command");
             }
-            return RESPSerializer.encodeArray([]);
-          } else if (subCmd === 'SET' && args.length >= 4) {
-            const param = (args[2] as any).value?.toString('utf8').toLowerCase() ?? '';
-            const val = (args[3] as any).value?.toString('utf8') ?? '';
-            if (param === 'maxmemory') {
-              this.engine.getMemoryGovernor().setMaxMemory(Number(val));
-              return RESP_CONSTANTS.OK;
-            } else if (param === 'maxmemory-policy') {
-              this.engine.getMemoryGovernor().setPolicy(val as EvictionPolicy);
-              return RESP_CONSTANTS.OK;
+            const configEntries: Array<[string, () => string]> = [
+              ['maxmemory', () => this.engine.getMemoryGovernor().getMaxMemory().toString()],
+              ['maxmemory-policy', () => this.engine.getMemoryGovernor().getPolicy()],
+              ['notify-keyspace-events', () => this.keyspaceNotifier.getConfig()],
+            ];
+            const matched = new Set<string>();
+            const result: Buffer[] = [];
+            for (let i = 2; i < args.length; i++) {
+              const pattern = (args[i] as any).value?.toString('utf8').toLowerCase() ?? '';
+              const regex = globToRegex(pattern);
+              for (const [key, getter] of configEntries) {
+                if (!matched.has(key) && regex.test(key)) {
+                  matched.add(key);
+                  result.push(Buffer.from(key), Buffer.from(getter()));
+                }
+              }
             }
-            return RESPSerializer.encodeError(`Unsupported CONFIG parameter ${param}`);
+            return RESPSerializer.encodeArray(result);
+          } else if (subCmd === 'SET') {
+            if (args.length < 4 || (args.length - 2) % 2 !== 0) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'config|set' command");
+            }
+            const validPolicies = new Set<EvictionPolicy>([
+              'noeviction',
+              'allkeys-lru',
+              'volatile-lru',
+              'allkeys-lfu',
+              'volatile-lfu',
+              'volatile-ttl',
+              'allkeys-random',
+              'volatile-random',
+            ]);
+            const updates: Array<() => void> = [];
+            for (let i = 2; i < args.length; i += 2) {
+              const param = (args[i] as any).value?.toString('utf8').toLowerCase() ?? '';
+              const val = (args[i + 1] as any).value?.toString('utf8') ?? '';
+              if (param === 'maxmemory') {
+                const parsed = Number(val);
+                if (val.trim().length === 0 || !Number.isFinite(parsed) || parsed < 0) {
+                  return RESPSerializer.encodeError(`Invalid argument '${val}' for CONFIG SET 'maxmemory'`);
+                }
+                updates.push(() => this.engine.getMemoryGovernor().setMaxMemory(parsed));
+              } else if (param === 'maxmemory-policy') {
+                if (!validPolicies.has(val as EvictionPolicy)) {
+                  return RESPSerializer.encodeError(
+                    `Invalid argument '${val}' for CONFIG SET 'maxmemory-policy'`
+                  );
+                }
+                updates.push(() => this.engine.getMemoryGovernor().setPolicy(val as EvictionPolicy));
+              } else if (param === 'notify-keyspace-events') {
+                try {
+                  parseKeyspaceFlags(val);
+                } catch (err: any) {
+                  return RESPSerializer.encodeError(err.message);
+                }
+                updates.push(() => this.keyspaceNotifier.setConfig(val));
+              } else {
+                return RESPSerializer.encodeError(`Unsupported CONFIG parameter ${param}`);
+              }
+            }
+            for (const apply of updates) {
+              apply();
+            }
+            return RESP_CONSTANTS.OK;
           }
           return RESPSerializer.encodeError(`Unknown CONFIG subcommand ${subCmd}`);
         }

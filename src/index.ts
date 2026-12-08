@@ -1,9 +1,16 @@
+import { PubSubHub } from './pubsub/hub.ts';
+import { KeyspaceNotifier } from './pubsub/keyspace.ts';
+import { StorageEngine } from './storage/engine.ts';
 import { TCPServer } from './server.ts';
 
 const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 6379;
 const host = process.env.HOST ?? '127.0.0.1';
+const notifyKeyspaceEvents = process.env.NOTIFY_KEYSPACE_EVENTS ?? '';
 
-const server = new TCPServer({ port, host });
+const pubsub = new PubSubHub();
+const keyspaceNotifier = new KeyspaceNotifier(pubsub, notifyKeyspaceEvents);
+const engine = new StorageEngine({ keyspaceNotifier });
+const server = new TCPServer({ port, host, engine, pubsub, keyspaceNotifier });
 
 async function main() {
   await server.start();
