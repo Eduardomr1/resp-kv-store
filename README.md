@@ -137,10 +137,11 @@ Diseñado con estándares de **Systems & Backend Core Engineering**: seguridad b
 - Bloques atómicos de ejecución secuencial: `MULTI`, `EXEC`, `DISCARD`.
 - Bloqueo optimista mediante `WATCH` y `UNWATCH`: Rastreo de versiones por clave (`keyVersions`). Si una clave observada es modificada por otro cliente antes del `EXEC`, la transacción se aborta de forma segura devolviendo Null Array (`*-1\r\n`).
 
-### 10. Motor de Pub/Sub
+### 10. Motor de Pub/Sub & Keyspace Event Notifications
 - Canales directos (`SUBSCRIBE`, `UNSUBSCRIBE`).
 - Canales por patrón glob (`PSUBSCRIBE`, `PUNSUBSCRIBE`).
 - Difusión de mensajes (`PUBLISH`) con entrega tanto a suscriptores directos como a patrones coincidentes.
+- **Notificaciones de Eventos del Espacio de Claves (`notify-keyspace-events`)**: Emisión reactiva en tiempo real hacia `__keyspace@0__:<key>` y `__keyevent@0__:<event>` integrada con `StorageEngine`, expiración pasiva/activa TTL, evicción por `maxmemory` y mutaciones de colecciones, Streams y RedisJSON.
 - Aislamiento estricto de contexto: sockets en modo Pub/Sub solo pueden invocar comandos de suscripción o finalización.
 
 ### 11. Redis Streams & Append-Only Message Log
@@ -306,6 +307,17 @@ Diseñado con estándares de **Systems & Backend Core Engineering**: seguridad b
 - `OBJECT ENCODING key`: Retorna el tipo de representación interna en memoria (`embstr`, `raw`, `hashtable`, `skiplist`, `quicklist`, `bloomfilter`, `count-min-sketch`, `cuckoofilter`, `topk`, `tdigest`, `timeseries`, `rejson-rl`).
 - `DBSIZE`: Retorna el número total de claves presentes en la base de datos.
 
+### 25. Keyspace Event Notifications (`notify-keyspace-events`) & `CONFIG`
+- Enrutador de eventos **`KeyspaceNotifier`** acoplado a `PubSubHub` y `StorageEngine` para observar mutaciones, expiraciones y evicciones en tiempo real sin polling:
+  - **Canales Keyspace (`K`)**: `__keyspace@0__:<key>` recibe como payload el nombre del evento (`set`, `del`, `expire`, `expired`, `evicted`, `hset`, `lpush`, `json.set`, etc.).
+  - **Canales Keyevent (`E`)**: `__keyevent@0__:<event>` recibe como payload el nombre de la clave afectada.
+- **Flags soportados y normalización canónica** (deshabilitado `""` por defecto):
+  - `K` (Keyspace), `E` (Keyevent), `g` (comandos genéricos: `del`, `expire`, `persist`, `restore`), `$` (Strings/Bitmaps/HLL), `l` (Lists), `s` (Sets), `h` (Hashes), `z` (Sorted Sets), `x` (expiraciones TTL pasivas y activas -> `expired`), `e` (evicciones por `maxmemory` -> `evicted`), `m` (fallos de lectura -> `missed`), y `A` (alias equivalente a `g$lshzxe`; excluye `K`, `E` y `m`).
+  - Los strings de configuración se validan y normalizan canónicamente (p. ej. `mAKE` -> `KEAm`, `KEg$lshzxe` -> `KEA`) y omiten eventos durante el replay AOF de arranque y rollbacks `OOM`.
+- **Configuración dinámica en tiempo de ejecución (`CONFIG`)**:
+  - `CONFIG GET pattern [pattern ...]`: Soporta búsqueda exacta y patrones glob (`*`, `notify-*`, `maxmemory*`) sobre `maxmemory`, `maxmemory-policy` y `notify-keyspace-events`.
+  - `CONFIG SET param value [param value ...]`: Validación atómica multiparámetro en vivo sin reinicio (y variable de entorno `NOTIFY_KEYSPACE_EVENTS` al iniciar desde `src/index.ts`).
+
 ---
 
 ## 🚀 Inicio Rápido
@@ -327,9 +339,9 @@ npm start
 node --experimental-strip-types src/index.ts
 ```
 
-Por defecto, el servidor escuchará en `127.0.0.1:6379`. Puedes configurar variables de entorno para puerto y host:
+Por defecto, el servidor escuchará en `127.0.0.1:6379`. Puedes configurar variables de entorno para puerto, host y notificaciones keyspace:
 ```bash
-PORT=6380 HOST=0.0.0.0 npm start
+PORT=6380 HOST=0.0.0.0 NOTIFY_KEYSPACE_EVENTS=KEA npm start
 ```
 
 ### Conexión con `redis-cli`
@@ -441,6 +453,13 @@ redis-cli -p 6379 JSON.OBJKEYS user:1 $
 redis-cli -p 6379 JSON.TOGGLE user:1 $.active
 # Salida: 1) (integer) 0
 
+# Keyspace Event Notifications & CONFIG
+redis-cli -p 6379 CONFIG SET notify-keyspace-events KEA
+# Salida: OK
+redis-cli -p 6379 CONFIG GET notify-keyspace-events
+# Salida: 1) "notify-keyspace-events"  2) "KEA"
+redis-cli -p 6379 PSUBSCRIBE '__keyspace@0__:*' '__keyevent@0__:*'
+
 # Serialización binaria por clave (DUMP / RESTORE) y snapshot RDB
 redis-cli -p 6379 DUMP trending_endpoints
 redis-cli -p 6379 RESTORE trending_endpoints_backup 60000 "<payload-binario>" REPLACE
@@ -453,7 +472,7 @@ redis-cli -p 6379 INFO
 
 ## 🧪 Pruebas Unitarias y de Integración
 
-El proyecto incluye 28 archivos de pruebas (42 suites) con **217 pruebas automatizadas** que cubren todas las ramas del sistema:
+El proyecto incluye 29 archivos de pruebas (45 suites) con **227 pruebas automatizadas** que cubren todas las ramas del sistema:
 
 ```bash
 npm test
@@ -486,8 +505,9 @@ npm test
 24. `tests/tdigest.test.ts`: T-Digest Streaming Quantile Estimator (escala $k_1$, precisión en colas p99/p99.9 con memoria acotada, `CDF`/`RANK`/`BYRANK`/`TRIMMED_MEAN`/`MERGE`, serialización binaria, ciclo de vida en `StorageEngine`, persistencia RDB/DUMP/RESTORE/AOF y suite completa `TDIGEST.*` sobre socket TCP en vivo).
 25. `tests/timeseries.test.ts`: RedisTimeSeries (`TSDB-TYPE`): ventana de retención, 6 políticas de duplicados, 8 agregaciones por bucket y modos `ALIGN`, filtros e índice secundario de etiquetas, serialización binaria Delta-of-Delta varint, ciclo de vida en `StorageEngine`, persistencia RDB/DUMP/RESTORE/AOF y suite completa `TS.*` sobre socket TCP en vivo.
 26. `tests/json.test.ts`: RedisJSON (`ReJSON-RL`): resolución JSONPath normalizada (`$`, punto/corchetes, índices negativos, slices, uniones, descenso recursivo `$..`), operaciones sobre números/booleanos/strings/arrays/objetos, codec binario `RJSN`, ciclo de vida en `StorageEngine` con `OOMError` rollback, persistencia RDB/DUMP/RESTORE/AOF y suite completa `JSON.*` sobre socket TCP en vivo con transacciones OCC.
+27. `tests/keyspace.test.ts`: Keyspace Event Notifications (`notify-keyspace-events`): parser/normalizador de flags (`K`, `E`, `g`, `$`, `l`, `s`, `h`, `z`, `x`, `e`, `m`, `A`), filtrado por categoría en `KeyspaceNotifier`, emisión en `StorageEngine` (strings, colecciones, Streams, JSON, expiración TTL pasiva/activa `expired` y evicción `evicted`), exclusión en replay AOF y pruebas end-to-end TCP con `CONFIG GET`/`CONFIG SET` y `PSUBSCRIBE`.
 
-**Resultado de ejecución**: `217 pass, 0 fail (100% éxito)`.
+**Resultado de ejecución**: `227 pass, 0 fail (100% éxito)`.
 
 ---
 
@@ -528,8 +548,9 @@ resp-kv-store/
 │   │   ├── lfu.ts
 │   │   ├── pool.ts
 │   │   └── types.ts
-│   ├── pubsub/                  # Engine de mensajería Pub/Sub y filtrado de patrones glob
+│   ├── pubsub/                  # Engine de mensajería Pub/Sub, patrones glob y keyspace notifications
 │   │   ├── hub.ts
+│   │   ├── keyspace.ts          # Parser de flags notify-keyspace-events y KeyspaceNotifier
 │   │   └── types.ts
 │   ├── replication/             # Replicación Maestro-Réplica, circular backlog y PSYNC2
 │   │   ├── backlog.ts
@@ -562,7 +583,7 @@ resp-kv-store/
 │   └── transactions/            # Engine de transacciones MULTI/EXEC y bloqueo optimista WATCH
 │       ├── manager.ts
 │       └── types.ts
-├── tests/                       # 28 archivos de pruebas unitarias y de integración (217 tests)
+├── tests/                       # 29 archivos de pruebas unitarias y de integración (227 tests)
 ├── package.json
 └── tsconfig.json
 ```
