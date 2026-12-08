@@ -76,3 +76,35 @@ export interface PatternEntry {
   regex: RegExp;
   subscribers: Set<Subscriber>;
 }
+
+/**
+ * Logical category of a Redis Keyspace Event Notification.
+ */
+export type KeyspaceEventCategory =
+  | 'generic'
+  | 'string'
+  | 'list'
+  | 'set'
+  | 'hash'
+  | 'zset'
+  | 'expired'
+  | 'evicted'
+  | 'missed'
+  | 'module';
+
+/**
+ * Decoded boolean configuration flags for `notify-keyspace-events`.
+ */
+export interface KeyspaceFlags {
+  keyspace: boolean;
+  keyevent: boolean;
+  generic: boolean;
+  string: boolean;
+  list: boolean;
+  set: boolean;
+  hash: boolean;
+  zset: boolean;
+  expired: boolean;
+  evicted: boolean;
+  missed: boolean;
+}
