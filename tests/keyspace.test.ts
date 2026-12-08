@@ -1,6 +1,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { PubSubHub } from '../src/pubsub/hub.ts';
@@ -17,8 +18,11 @@ import {
 } from '../src/pubsub/keyspace.ts';
 import type { Subscriber } from '../src/pubsub/types.ts';
 import { RESPParser } from '../src/resp/parser.ts';
+import { RESPSerializer } from '../src/resp/serializer.ts';
+import type { RESPValue } from '../src/resp/types.ts';
 import { StorageEngine } from '../src/storage/engine.ts';
 import { OOMError } from '../src/eviction/types.ts';
+import { TCPServer } from '../src/server.ts';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -519,6 +523,303 @@ describe('StorageEngine Keyspace Notifications Suite', () => {
       assert.equal(keSub.frames.length, 0);
     } finally {
       engine.close();
+    }
+  });
+});
+
+class LiveRespClient {
+  public readonly socket: net.Socket;
+  private readonly parser = new RESPParser();
+  private readonly queue: RESPValue[] = [];
+  private readonly waiters: Array<(val: RESPValue) => void> = [];
+
+  private constructor(socket: net.Socket) {
+    this.socket = socket;
+    socket.on('data', (chunk) => {
+      this.parser.feed(chunk);
+      for (const frame of this.parser.parse()) {
+        const waiter = this.waiters.shift();
+        if (waiter) {
+          waiter(frame);
+        } else {
+          this.queue.push(frame);
+        }
+      }
+    });
+  }
+
+  public static async connect(port: number, host: string = '127.0.0.1'): Promise<LiveRespClient> {
+    const socket = net.createConnection({ port, host });
+    await new Promise<void>((resolve, reject) => {
+      socket.once('connect', () => resolve());
+      socket.once('error', reject);
+    });
+    return new LiveRespClient(socket);
+  }
+
+  public nextFrame(timeoutMs: number = 3000): Promise<RESPValue> {
+    if (this.queue.length > 0) {
+      return Promise.resolve(this.queue.shift()!);
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.indexOf(onFrame);
+        if (idx !== -1) this.waiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for RESP frame after ${timeoutMs}ms`));
+      }, timeoutMs);
+      const onFrame = (val: RESPValue) => {
+        clearTimeout(timer);
+        resolve(val);
+      };
+      this.waiters.push(onFrame);
+    });
+  }
+
+  public async command(...args: (string | Buffer)[]): Promise<RESPValue> {
+    this.socket.write(RESPSerializer.encodeArray(args));
+    return this.nextFrame();
+  }
+
+  public async readNFrames(count: number, timeoutMs: number = 3000): Promise<RESPValue[]> {
+    const frames: RESPValue[] = [];
+    for (let i = 0; i < count; i++) {
+      frames.push(await this.nextFrame(timeoutMs));
+    }
+    return frames;
+  }
+
+  public pendingCount(): number {
+    return this.queue.length;
+  }
+
+  public close(): void {
+    this.socket.destroy();
+  }
+}
+
+function decodePMessage(frame: RESPValue): { kind: string; pattern: string; channel: string; message: string } {
+  assert.equal(frame.type, 'array');
+  const arr = frame.value as any[];
+  assert.equal(arr.length, 4);
+  return {
+    kind: arr[0].value.toString('utf8'),
+    pattern: arr[1].value.toString('utf8'),
+    channel: arr[2].value.toString('utf8'),
+    message: arr[3].value.toString('utf8'),
+  };
+}
+
+function decodeArrayStrings(frame: RESPValue): string[] {
+  assert.equal(frame.type, 'array');
+  return (frame.value as any[]).map((el) => el.value.toString('utf8'));
+}
+
+describe('TCPServer Keyspace Notifications & CONFIG Integration Suite', () => {
+  test('supports CONFIG GET/SET notify-keyspace-events and live PSUBSCRIBE end-to-end delivery', async () => {
+    const PORT = 16480;
+    const server = new TCPServer({ port: PORT, host: '127.0.0.1' });
+    await server.start();
+
+    const cmdClient = await LiveRespClient.connect(PORT);
+    const ksSub = await LiveRespClient.connect(PORT);
+    const keSub = await LiveRespClient.connect(PORT);
+
+    try {
+      // 1. Default config is disabled (''), supports glob patterns and error validation
+      assert.deepEqual(decodeArrayStrings(await cmdClient.command('CONFIG', 'GET', 'notify-keyspace-events')), [
+        'notify-keyspace-events',
+        '',
+      ]);
+      assert.deepEqual(decodeArrayStrings(await cmdClient.command('CONFIG', 'GET', 'notify-*')), [
+        'notify-keyspace-events',
+        '',
+      ]);
+      const allCfg = decodeArrayStrings(await cmdClient.command('CONFIG', 'GET', '*'));
+      assert.deepEqual(allCfg, [
+        'maxmemory',
+        '0',
+        'maxmemory-policy',
+        'noeviction',
+        'notify-keyspace-events',
+        '',
+      ]);
+
+      const badFlagRes = await cmdClient.command('CONFIG', 'SET', 'notify-keyspace-events', 'invalid');
+      assert.equal(badFlagRes.type, 'error');
+
+      const badParamRes = await cmdClient.command('CONFIG', 'SET', 'unknown-param', '123');
+      assert.equal(badParamRes.type, 'error');
+
+      const badArityRes = await cmdClient.command('CONFIG', 'GET');
+      assert.equal(badArityRes.type, 'error');
+
+      // 2. Subscribe to __keyspace@0__:* and __keyevent@0__:*
+      const ksAck = await ksSub.command('PSUBSCRIBE', '__keyspace@0__:*');
+      assert.equal(ksAck.type, 'array');
+      assert.equal((ksAck.value[0] as any).value.toString('utf8'), 'psubscribe');
+      assert.equal((ksAck.value[1] as any).value.toString('utf8'), '__keyspace@0__:*');
+      assert.equal((ksAck.value[2] as any).value, 1);
+
+      const keAck = await keSub.command('PSUBSCRIBE', '__keyevent@0__:*');
+      assert.equal(keAck.type, 'array');
+      assert.equal((keAck.value[0] as any).value.toString('utf8'), 'psubscribe');
+
+      // While disabled, mutations emit nothing
+      const setSilent = await cmdClient.command('SET', 'silent', 'v0');
+      assert.equal(setSilent.type, 'simple_string');
+      await sleep(25);
+      assert.equal(ksSub.pendingCount(), 0);
+      assert.equal(keSub.pendingCount(), 0);
+
+      // 3. Enable KEA (via canonicalizable alias mAKE -> KEAm)
+      const cfgOk = await cmdClient.command('CONFIG', 'SET', 'notify-keyspace-events', 'mAKE');
+      assert.equal(cfgOk.type, 'simple_string');
+      assert.equal(cfgOk.value, 'OK');
+      assert.deepEqual(decodeArrayStrings(await cmdClient.command('CONFIG', 'GET', 'notify-keyspace-events')), [
+        'notify-keyspace-events',
+        'KEAm',
+      ]);
+
+      // 4. Live mutations: SET with EX, HSET, LPUSH, JSON.SET, JSON.NUMINCRBY, DEL
+      await cmdClient.command('SET', 'order:1', 'pending', 'EX', '30');
+      await cmdClient.command('HSET', 'cart:1', 'itemA', '2');
+      await cmdClient.command('LPUSH', 'queue:1', 'job1');
+      await cmdClient.command('JSON.SET', 'profile:1', '$', '{"score":10}');
+      await cmdClient.command('JSON.NUMINCRBY', 'profile:1', '$.score', '5');
+      await cmdClient.command('DEL', 'cart:1');
+
+      const expected = [
+        ['__keyspace@0__:order:1', 'set', '__keyevent@0__:set', 'order:1'],
+        ['__keyspace@0__:order:1', 'expire', '__keyevent@0__:expire', 'order:1'],
+        ['__keyspace@0__:cart:1', 'hset', '__keyevent@0__:hset', 'cart:1'],
+        ['__keyspace@0__:queue:1', 'lpush', '__keyevent@0__:lpush', 'queue:1'],
+        ['__keyspace@0__:profile:1', 'json.set', '__keyevent@0__:json.set', 'profile:1'],
+        ['__keyspace@0__:profile:1', 'json.numincrby', '__keyevent@0__:json.numincrby', 'profile:1'],
+        ['__keyspace@0__:cart:1', 'del', '__keyevent@0__:del', 'cart:1'],
+      ];
+
+      const ksFrames = (await ksSub.readNFrames(expected.length)).map(decodePMessage);
+      const keFrames = (await keSub.readNFrames(expected.length)).map(decodePMessage);
+
+      for (let i = 0; i < expected.length; i++) {
+        assert.equal(ksFrames[i]!.kind, 'pmessage');
+        assert.equal(ksFrames[i]!.pattern, '__keyspace@0__:*');
+        assert.equal(ksFrames[i]!.channel, expected[i]![0]);
+        assert.equal(ksFrames[i]!.message, expected[i]![1]);
+
+        assert.equal(keFrames[i]!.kind, 'pmessage');
+        assert.equal(keFrames[i]!.pattern, '__keyevent@0__:*');
+        assert.equal(keFrames[i]!.channel, expected[i]![2]);
+        assert.equal(keFrames[i]!.message, expected[i]![3]);
+      }
+
+      // 5. Wait past TTL -> expired notification (plus missed on GET with KEAm)
+      await cmdClient.command('PEXPIRE', 'order:1', '50');
+      assert.equal(decodePMessage(await ksSub.nextFrame()).message, 'expire');
+      assert.equal(decodePMessage(await keSub.nextFrame()).channel, '__keyevent@0__:expire');
+
+      await sleep(80);
+      const expiredGet = await cmdClient.command('GET', 'order:1');
+      assert.equal(expiredGet.type, 'null');
+
+      const expKs = decodePMessage(await ksSub.nextFrame());
+      assert.equal(expKs.channel, '__keyspace@0__:order:1');
+      assert.equal(expKs.message, 'expired');
+
+      const expKe = decodePMessage(await keSub.nextFrame());
+      assert.equal(expKe.channel, '__keyevent@0__:expired');
+      assert.equal(expKe.message, 'order:1');
+
+      const missKs = decodePMessage(await ksSub.nextFrame());
+      assert.equal(missKs.channel, '__keyspace@0__:order:1');
+      assert.equal(missKs.message, 'missed');
+
+      const missKe = decodePMessage(await keSub.nextFrame());
+      assert.equal(missKe.channel, '__keyevent@0__:missed');
+      assert.equal(missKe.message, 'order:1');
+
+      // 6. Eviction notification via multi-param CONFIG SET over live TCP
+      await cmdClient.command('DEL', 'silent', 'queue:1', 'profile:1');
+      await ksSub.readNFrames(3);
+      await keSub.readNFrames(3);
+
+      const multiCfg = await cmdClient.command(
+        'CONFIG',
+        'SET',
+        'maxmemory',
+        '150',
+        'maxmemory-policy',
+        'allkeys-lru',
+        'notify-keyspace-events',
+        'KEe'
+      );
+      assert.equal(multiCfg.type, 'simple_string');
+
+      await cmdClient.command('SET', 'ev:a', '1234');
+      await sleep(15);
+      await cmdClient.command('SET', 'ev:b', '1234');
+      await sleep(15);
+      await cmdClient.command('GET', 'ev:a');
+      await sleep(15);
+      await cmdClient.command('SET', 'ev:c', '1234');
+
+      const evictKs = decodePMessage(await ksSub.nextFrame());
+      assert.equal(evictKs.channel, '__keyspace@0__:ev:b');
+      assert.equal(evictKs.message, 'evicted');
+
+      const evictKe = decodePMessage(await keSub.nextFrame());
+      assert.equal(evictKe.channel, '__keyevent@0__:evicted');
+      assert.equal(evictKe.message, 'ev:b');
+
+      // 7. Disable notifications dynamically
+      await cmdClient.command('CONFIG', 'SET', 'notify-keyspace-events', '');
+      assert.deepEqual(decodeArrayStrings(await cmdClient.command('CONFIG', 'GET', 'notify-keyspace-events')), [
+        'notify-keyspace-events',
+        '',
+      ]);
+      await cmdClient.command('SET', 'after:off', 'val');
+      await sleep(25);
+      assert.equal(ksSub.pendingCount(), 0);
+      assert.equal(keSub.pendingCount(), 0);
+    } finally {
+      cmdClient.close();
+      ksSub.close();
+      keSub.close();
+      await server.stop();
+    }
+  });
+
+  test('initializes notify-keyspace-events from ServerOptions without runtime CONFIG SET', async () => {
+    const PORT = 16481;
+    const server = new TCPServer({
+      port: PORT,
+      host: '127.0.0.1',
+      notifyKeyspaceEvents: 'K$',
+    });
+    await server.start();
+
+    const cmdClient = await LiveRespClient.connect(PORT);
+    const subClient = await LiveRespClient.connect(PORT);
+
+    try {
+      assert.deepEqual(decodeArrayStrings(await cmdClient.command('CONFIG', 'GET', 'notify-keyspace-events')), [
+        'notify-keyspace-events',
+        'K$',
+      ]);
+
+      await subClient.command('PSUBSCRIBE', '__keyspace@0__:boot:*');
+      await cmdClient.command('SET', 'boot:1', 'ready');
+      await cmdClient.command('HSET', 'boot:hash', 'f', 'v'); // filtered out under K$
+
+      const msg = decodePMessage(await subClient.nextFrame());
+      assert.equal(msg.channel, '__keyspace@0__:boot:1');
+      assert.equal(msg.message, 'set');
+      await sleep(20);
+      assert.equal(subClient.pendingCount(), 0);
+    } finally {
+      cmdClient.close();
+      subClient.close();
+      await server.stop();
     }
   });
 });
