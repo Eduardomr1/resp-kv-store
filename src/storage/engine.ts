@@ -57,6 +57,7 @@ import {
 } from './types.ts';
 import { MemoryGovernor } from '../eviction/governor.ts';
 import { updateLFU, LFU_INIT_VAL } from '../eviction/lfu.ts';
+import type { KeyspaceNotifier, KeyspaceEventCategory } from '../pubsub/keyspace.ts';
 
 const MIN_INT64 = -9223372036854775808n;
 const MAX_INT64 = 9223372036854775807n;
@@ -101,6 +102,7 @@ export class StorageEngine {
   private aof: AOFManager | null = null;
   private isReplayingAOF: boolean = false;
   private memoryGovernor: MemoryGovernor;
+  private keyspaceNotifier: KeyspaceNotifier | null = null;
 
   // Telemetry & metrics
   private statsCounters = {
@@ -124,7 +126,10 @@ export class StorageEngine {
       maxmemory: options.maxmemory ?? 0,
       maxmemoryPolicy: options.maxmemoryPolicy ?? 'noeviction',
       evictionSampleSize: options.evictionSampleSize ?? 5,
+      keyspaceNotifier: options.keyspaceNotifier ?? null,
     };
+
+    this.keyspaceNotifier = this.options.keyspaceNotifier;
 
     this.memoryGovernor = new MemoryGovernor({
       maxmemory: this.options.maxmemory,
@@ -135,7 +140,13 @@ export class StorageEngine {
         getKeys: () => Array.from(this.store.keys()),
         getVolatileKeys: () => Array.from(this.expires.keys()),
         getEntry: (k) => this.store.get(k),
-        delete: (k) => this.deleteInternal(k, false),
+        delete: (k) => {
+          const deleted = this.deleteInternal(k, false, false);
+          if (deleted) {
+            this.emitKeyspace('evicted', 'evicted', k);
+          }
+          return deleted;
+        },
         sampleRandomKeys: (count, volatileOnly) => {
           const source = volatileOnly ? this.expiringKeyList : Array.from(this.store.keys());
           if (source.length === 0) return [];
@@ -198,6 +209,19 @@ export class StorageEngine {
     return this.memoryGovernor;
   }
 
+  public setKeyspaceNotifier(notifier: KeyspaceNotifier | null): void {
+    this.keyspaceNotifier = notifier;
+  }
+
+  public getKeyspaceNotifier(): KeyspaceNotifier | null {
+    return this.keyspaceNotifier;
+  }
+
+  private emitKeyspace(category: KeyspaceEventCategory, event: string, key: string): void {
+    if (this.isReplayingAOF || !this.keyspaceNotifier) return;
+    this.keyspaceNotifier.notify(category, event, key);
+  }
+
   public recordAccess(entry: StorageEntry): void {
     const now = Date.now();
     entry.lastAccessTime = now;
@@ -218,6 +242,7 @@ export class StorageEngine {
   private isExpired(key: string, entry: StorageEntry): boolean {
     if (entry.expiresAt !== null && entry.expiresAt <= Date.now()) {
       this.deleteInternal(key, true /* isPassive */);
+      this.emitKeyspace('expired', 'expired', key);
       return true;
     }
     return false;
@@ -226,7 +251,7 @@ export class StorageEngine {
   /**
    * Removes key from storage and secondary expiration index.
    */
-  private deleteInternal(key: string, isPassive: boolean): boolean {
+  private deleteInternal(key: string, isPassive: boolean, countAsExpiry: boolean = true): boolean {
     const entry = this.store.get(key);
     if (!entry) return false;
 
@@ -241,10 +266,12 @@ export class StorageEngine {
       this.removeFromExpiringList(key);
     }
 
-    if (isPassive) {
-      this.statsCounters.expiredPassive++;
-    } else {
-      this.statsCounters.expiredActive++;
+    if (countAsExpiry) {
+      if (isPassive) {
+        this.statsCounters.expiredPassive++;
+      } else {
+        this.statsCounters.expiredActive++;
+      }
     }
 
     return true;
@@ -299,6 +326,7 @@ export class StorageEngine {
 
         if (candidateExp !== undefined && candidateExp <= now) {
           this.deleteInternal(candidateKey, false);
+          this.emitKeyspace('expired', 'expired', candidateKey);
           expiredCount++;
         }
       }
@@ -331,6 +359,15 @@ export class StorageEngine {
   // ==========================================
 
   public set(key: string, value: Buffer | string, options: SetOptions = {}): boolean {
+    return this.setInternal(key, value, options, 'set');
+  }
+
+  private setInternal(
+    key: string,
+    value: Buffer | string,
+    options: SetOptions = {},
+    eventName: string | null = 'set'
+  ): boolean {
     const existing = this.store.get(key);
     const isExisted = existing !== undefined && !this.isExpired(key, existing);
 
@@ -339,6 +376,11 @@ export class StorageEngine {
 
     const valBuffer = Buffer.isBuffer(value) ? value : Buffer.from(value, 'utf8');
     const now = Date.now();
+    const hasExplicitExpire =
+      options.ex !== undefined ||
+      options.px !== undefined ||
+      options.exat !== undefined ||
+      options.pxat !== undefined;
 
     let expiresAt: number | null = null;
     if (options.keepttl && isExisted && existing) {
@@ -355,6 +397,10 @@ export class StorageEngine {
 
     if (expiresAt !== null && expiresAt <= now) {
       if (isExisted) this.deleteInternal(key, true);
+      if (eventName) {
+        this.emitKeyspace('string', eventName, key);
+        this.emitKeyspace('expired', 'expired', key);
+      }
       return true;
     }
 
@@ -404,6 +450,13 @@ export class StorageEngine {
     }
     this.logAOF(aofArgs);
 
+    if (eventName) {
+      this.emitKeyspace('string', eventName, key);
+    }
+    if (eventName === 'set' && hasExplicitExpire && expiresAt !== null) {
+      this.emitKeyspace('generic', 'expire', key);
+    }
+
     return true;
   }
 
@@ -411,6 +464,7 @@ export class StorageEngine {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
       this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
       return null;
     }
 
@@ -488,7 +542,7 @@ export class StorageEngine {
       throw new Error('ERR increment or decrement would overflow');
     }
 
-    this.set(key, Buffer.from(next.toString(), 'ascii'), { keepttl: true });
+    this.setInternal(key, Buffer.from(next.toString(), 'ascii'), { keepttl: true }, 'incrby');
     const asNum = Number(next);
     return Number.isSafeInteger(asNum) ? asNum : next;
   }
@@ -516,7 +570,7 @@ export class StorageEngine {
     }
 
     if (!entry) {
-      this.set(key, appendBuf);
+      this.setInternal(key, appendBuf, {}, 'append');
       return appendBuf.length;
     }
 
@@ -525,13 +579,14 @@ export class StorageEngine {
     }
 
     const combined = Buffer.concat([entry.data.value, appendBuf]);
-    this.set(key, combined, { keepttl: true });
+    this.setInternal(key, combined, { keepttl: true }, 'append');
     return combined.length;
   }
 
   public strlen(key: string): number {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
       return 0;
     }
     if (entry.data.type !== 'string') {
@@ -545,6 +600,7 @@ export class StorageEngine {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
       this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
       return null;
     }
     if (entry.data.type !== 'string') {
@@ -554,6 +610,7 @@ export class StorageEngine {
     const val = entry.data.value;
     this.deleteInternal(key, true);
     this.logAOF(['DEL', key]);
+    this.emitKeyspace('generic', 'del', key);
     return val;
   }
 
@@ -561,6 +618,7 @@ export class StorageEngine {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
       this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
       return null;
     }
     if (entry.data.type !== 'string') {
@@ -592,10 +650,12 @@ export class StorageEngine {
       if (expiresAt <= now) {
         this.deleteInternal(key, true);
         this.logAOF(['DEL', key]);
+        this.emitKeyspace('generic', 'del', key);
       } else {
         entry.expiresAt = expiresAt;
         this.addToExpiringList(key, expiresAt);
         this.logAOF(['PEXPIREAT', key, expiresAt.toString()]);
+        this.emitKeyspace('generic', 'expire', key);
       }
     }
 
@@ -619,13 +679,16 @@ export class StorageEngine {
     }
 
     const { buffer: newBuf, oldBit } = BitmapHelper.setBit(buf, offset, value);
-    this.set(key, newBuf);
+    this.setInternal(key, newBuf, {}, 'setbit');
     return oldBit;
   }
 
   public getbit(key: string, offset: number): number {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return 0;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return 0;
+    }
     if (entry.data.type !== 'string') throw new WrongTypeError();
     this.recordAccess(entry);
     return BitmapHelper.getBit(entry.data.value, offset);
@@ -633,7 +696,10 @@ export class StorageEngine {
 
   public bitcount(key: string, start?: number, end?: number): number {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return 0;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return 0;
+    }
     if (entry.data.type !== 'string') throw new WrongTypeError();
     this.recordAccess(entry);
     return BitmapHelper.bitCount(entry.data.value, start, end);
@@ -641,7 +707,10 @@ export class StorageEngine {
 
   public bitpos(key: string, bit: 0 | 1, start?: number, end?: number): number {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return bit === 0 ? 0 : -1;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return bit === 0 ? 0 : -1;
+    }
     if (entry.data.type !== 'string') throw new WrongTypeError();
     this.recordAccess(entry);
     return BitmapHelper.bitPos(entry.data.value, bit, start, end);
@@ -661,7 +730,7 @@ export class StorageEngine {
     }
 
     const result = BitmapHelper.bitOp(op, buffers);
-    this.set(destKey, result);
+    this.setInternal(destKey, result, {}, 'set');
     return result.length;
   }
 
@@ -689,7 +758,7 @@ export class StorageEngine {
     }
 
     if (modified || !entry) {
-      this.set(key, hll.toBuffer());
+      this.setInternal(key, hll.toBuffer(), {}, 'pfadd');
       return modified ? 1 : 0;
     }
     return 0;
@@ -700,7 +769,10 @@ export class StorageEngine {
 
     if (keys.length === 1) {
       const entry = this.store.get(keys[0]);
-      if (!entry || this.isExpired(keys[0], entry)) return 0;
+      if (!entry || this.isExpired(keys[0], entry)) {
+        this.emitKeyspace('missed', 'missed', keys[0]);
+        return 0;
+      }
       if (entry.data.type !== 'string') throw new WrongTypeError();
       this.recordAccess(entry);
       const hll = HyperLogLog.fromBuffer(entry.data.value);
@@ -739,7 +811,7 @@ export class StorageEngine {
       targetHll.merge(hll);
     }
 
-    this.set(destKey, targetHll.toBuffer());
+    this.setInternal(destKey, targetHll.toBuffer(), {}, 'pfmerge');
     return true;
   }
 
@@ -748,11 +820,19 @@ export class StorageEngine {
   // ==========================================
 
   public hset(key: string, field: string, value: Buffer | string): number {
+    return this.hsetInternal(key, field, value, 'hset');
+  }
+
+  private hsetInternal(
+    key: string,
+    field: string,
+    value: Buffer | string,
+    eventName: string = 'hset'
+  ): number {
     let entry = this.store.get(key);
     if (entry && this.isExpired(key, entry)) entry = undefined;
 
     const valBuffer = Buffer.isBuffer(value) ? value : Buffer.from(value, 'utf8');
-    let isNewKey = false;
     let isNewField = false;
 
     if (!entry) {
@@ -767,7 +847,6 @@ export class StorageEngine {
         updatedAt: Date.now(),
       };
       this.store.set(key, entry);
-      isNewKey = true;
     } else if (entry.data.type !== 'hash') {
       throw new WrongTypeError();
     }
@@ -782,6 +861,7 @@ export class StorageEngine {
     this.statsCounters.memoryEstimateBytes += Buffer.byteLength(field) + valBuffer.length + 32;
 
     this.logAOF(['HSET', key, field, valBuffer]);
+    this.emitKeyspace('hash', eventName, key);
     return isNewField ? 1 : 0;
   }
 
@@ -789,6 +869,7 @@ export class StorageEngine {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
       this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
       return null;
     }
     if (entry.data.type !== 'hash') throw new WrongTypeError();
@@ -806,6 +887,7 @@ export class StorageEngine {
   public hmget(key: string, fields: string[]): (Buffer | null)[] {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
       return fields.map(() => null);
     }
     if (entry.data.type !== 'hash') throw new WrongTypeError();
@@ -830,26 +912,37 @@ export class StorageEngine {
       }
     }
 
-    if (map.size === 0) {
-      this.deleteInternal(key, true);
-    }
-
     if (count > 0) {
       this.logAOF(['HDEL', key, ...fields]);
+      this.emitKeyspace('hash', 'hdel', key);
     }
+
+    if (map.size === 0) {
+      this.deleteInternal(key, true);
+      if (count > 0) {
+        this.emitKeyspace('generic', 'del', key);
+      }
+    }
+
     return count;
   }
 
   public hexists(key: string, field: string): boolean {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return false;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return false;
+    }
     if (entry.data.type !== 'hash') throw new WrongTypeError();
     return (entry.data.value as Map<string, Buffer>).has(field);
   }
 
   public hgetall(key: string): [string, Buffer][] {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'hash') throw new WrongTypeError();
 
     return Array.from((entry.data.value as Map<string, Buffer>).entries());
@@ -857,7 +950,10 @@ export class StorageEngine {
 
   public hkeys(key: string): string[] {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'hash') throw new WrongTypeError();
 
     return Array.from((entry.data.value as Map<string, Buffer>).keys());
@@ -865,7 +961,10 @@ export class StorageEngine {
 
   public hvals(key: string): Buffer[] {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'hash') throw new WrongTypeError();
 
     return Array.from((entry.data.value as Map<string, Buffer>).values());
@@ -873,7 +972,10 @@ export class StorageEngine {
 
   public hlen(key: string): number {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return 0;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return 0;
+    }
     if (entry.data.type !== 'hash') throw new WrongTypeError();
     return (entry.data.value as Map<string, Buffer>).size;
   }
@@ -886,7 +988,7 @@ export class StorageEngine {
         return false;
       }
     }
-    this.hset(key, field, value);
+    this.hsetInternal(key, field, value, 'hset');
     return true;
   }
 
@@ -929,7 +1031,7 @@ export class StorageEngine {
       }
     }
 
-    this.hset(key, field, Buffer.from(next.toString(), 'ascii'));
+    this.hsetInternal(key, field, Buffer.from(next.toString(), 'ascii'), 'hincrby');
     const asNum = Number(next);
     return Number.isSafeInteger(asNum) ? asNum : next;
   }
@@ -946,6 +1048,7 @@ export class StorageEngine {
   ): string | (string | Buffer)[] | null {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
       return count === undefined ? null : [];
     }
     if (entry.data.type !== 'hash') throw new WrongTypeError();
@@ -1022,6 +1125,9 @@ export class StorageEngine {
     entry.updatedAt = Date.now();
 
     this.logAOF(['LPUSH', key, ...values.map((v) => (Buffer.isBuffer(v) ? v : Buffer.from(v)))]);
+    if (values.length > 0) {
+      this.emitKeyspace('list', 'lpush', key);
+    }
     return list.length;
   }
 
@@ -1050,6 +1156,9 @@ export class StorageEngine {
     entry.updatedAt = Date.now();
 
     this.logAOF(['RPUSH', key, ...values.map((v) => (Buffer.isBuffer(v) ? v : Buffer.from(v)))]);
+    if (values.length > 0) {
+      this.emitKeyspace('list', 'rpush', key);
+    }
     return list.length;
   }
 
@@ -1064,8 +1173,11 @@ export class StorageEngine {
     if (count === 1) {
       const popped = list.shift()!;
       this.statsCounters.memoryEstimateBytes -= popped.length + 16;
-      if (list.length === 0) this.deleteInternal(key, true);
+      const emptied = list.length === 0;
+      if (emptied) this.deleteInternal(key, true);
       this.logAOF(['LPOP', key]);
+      this.emitKeyspace('list', 'lpop', key);
+      if (emptied) this.emitKeyspace('generic', 'del', key);
       return popped;
     }
 
@@ -1076,8 +1188,13 @@ export class StorageEngine {
       this.statsCounters.memoryEstimateBytes -= item.length + 16;
       poppedItems.push(item);
     }
-    if (list.length === 0) this.deleteInternal(key, true);
+    const emptied = list.length === 0;
+    if (emptied) this.deleteInternal(key, true);
     this.logAOF(['LPOP', key, count.toString()]);
+    if (poppedItems.length > 0) {
+      this.emitKeyspace('list', 'lpop', key);
+      if (emptied) this.emitKeyspace('generic', 'del', key);
+    }
     return poppedItems;
   }
 
@@ -1092,8 +1209,11 @@ export class StorageEngine {
     if (count === 1) {
       const popped = list.pop()!;
       this.statsCounters.memoryEstimateBytes -= popped.length + 16;
-      if (list.length === 0) this.deleteInternal(key, true);
+      const emptied = list.length === 0;
+      if (emptied) this.deleteInternal(key, true);
       this.logAOF(['RPOP', key]);
+      this.emitKeyspace('list', 'rpop', key);
+      if (emptied) this.emitKeyspace('generic', 'del', key);
       return popped;
     }
 
@@ -1104,14 +1224,22 @@ export class StorageEngine {
       this.statsCounters.memoryEstimateBytes -= item.length + 16;
       poppedItems.push(item);
     }
-    if (list.length === 0) this.deleteInternal(key, true);
+    const emptied = list.length === 0;
+    if (emptied) this.deleteInternal(key, true);
     this.logAOF(['RPOP', key, count.toString()]);
+    if (poppedItems.length > 0) {
+      this.emitKeyspace('list', 'rpop', key);
+      if (emptied) this.emitKeyspace('generic', 'del', key);
+    }
     return poppedItems;
   }
 
   public lrange(key: string, start: number, stop: number): Buffer[] {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'list') throw new WrongTypeError();
 
     const list = entry.data.value as Buffer[];
@@ -1130,14 +1258,20 @@ export class StorageEngine {
 
   public llen(key: string): number {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return 0;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return 0;
+    }
     if (entry.data.type !== 'list') throw new WrongTypeError();
     return (entry.data.value as Buffer[]).length;
   }
 
   public lindex(key: string, index: number): Buffer | null {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return null;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return null;
+    }
     if (entry.data.type !== 'list') throw new WrongTypeError();
     this.recordAccess(entry);
 
@@ -1167,6 +1301,7 @@ export class StorageEngine {
     entry.updatedAt = Date.now();
     this.recordAccess(entry);
     this.logAOF(['LSET', key, resolved.toString(), buf]);
+    this.emitKeyspace('list', 'lset', key);
   }
 
   public ltrim(key: string, start: number, stop: number): void {
@@ -1187,6 +1322,8 @@ export class StorageEngine {
     if (startIdx > stopIdx || startIdx >= len) {
       this.deleteInternal(key, true);
       this.logAOF(['DEL', key]);
+      this.emitKeyspace('list', 'ltrim', key);
+      this.emitKeyspace('generic', 'del', key);
       return;
     }
 
@@ -1202,6 +1339,7 @@ export class StorageEngine {
     entry.data.value = kept;
     entry.updatedAt = Date.now();
     this.logAOF(['LTRIM', key, start.toString(), stop.toString()]);
+    this.emitKeyspace('list', 'ltrim', key);
   }
 
   public lmove(
@@ -1266,11 +1404,16 @@ export class StorageEngine {
 
     if (added > 0) {
       this.logAOF(['SADD', key, ...members]);
+      this.emitKeyspace('set', 'sadd', key);
     }
     return added;
   }
 
   public srem(key: string, ...members: string[]): number {
+    return this.sremInternal(key, members, 'srem');
+  }
+
+  private sremInternal(key: string, members: string[], eventName: string = 'srem'): number {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) return 0;
     if (entry.data.type !== 'set') throw new WrongTypeError();
@@ -1284,19 +1427,27 @@ export class StorageEngine {
       }
     }
 
-    if (set.size === 0) {
-      this.deleteInternal(key, true);
-    }
-
     if (removed > 0) {
       this.logAOF(['SREM', key, ...members]);
+      this.emitKeyspace('set', eventName, key);
     }
+
+    if (set.size === 0) {
+      this.deleteInternal(key, true);
+      if (removed > 0) {
+        this.emitKeyspace('generic', 'del', key);
+      }
+    }
+
     return removed;
   }
 
   public smembers(key: string): string[] {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'set') throw new WrongTypeError();
 
     return Array.from((entry.data.value as Set<string>).values());
@@ -1304,7 +1455,10 @@ export class StorageEngine {
 
   public sismember(key: string, member: string): boolean {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return false;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return false;
+    }
     if (entry.data.type !== 'set') throw new WrongTypeError();
 
     return (entry.data.value as Set<string>).has(member);
@@ -1312,7 +1466,10 @@ export class StorageEngine {
 
   public scard(key: string): number {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return 0;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return 0;
+    }
     if (entry.data.type !== 'set') throw new WrongTypeError();
     return (entry.data.value as Set<string>).size;
   }
@@ -1320,6 +1477,7 @@ export class StorageEngine {
   public smismember(key: string, members: string[]): number[] {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
       return members.map(() => 0);
     }
     if (entry.data.type !== 'set') throw new WrongTypeError();
@@ -1331,6 +1489,7 @@ export class StorageEngine {
   public srandmember(key: string, count?: number): string | string[] | null {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
       return count === undefined ? null : [];
     }
     if (entry.data.type !== 'set') throw new WrongTypeError();
@@ -1380,14 +1539,14 @@ export class StorageEngine {
     if (count === undefined) {
       const picked = this.srandmember(key) as string | null;
       if (picked === null) return null;
-      this.srem(key, picked);
+      this.sremInternal(key, [picked], 'spop');
       return picked;
     }
 
     if (count === 0) return [];
     const pickedList = this.srandmember(key, count) as string[];
     if (pickedList.length > 0) {
-      this.srem(key, ...pickedList);
+      this.sremInternal(key, pickedList, 'spop');
     }
     return pickedList;
   }
@@ -1505,6 +1664,15 @@ export class StorageEngine {
   // ==========================================
 
   public zadd(key: string, score: number, member: string): number {
+    return this.zaddInternal(key, score, member, 'zadd');
+  }
+
+  private zaddInternal(
+    key: string,
+    score: number,
+    member: string,
+    eventName: string = 'zadd'
+  ): number {
     let entry = this.store.get(key);
     if (entry && this.isExpired(key, entry)) entry = undefined;
 
@@ -1543,12 +1711,18 @@ export class StorageEngine {
     entry.updatedAt = Date.now();
 
     this.logAOF(['ZADD', key, score.toString(), member]);
+    if (added > 0 || prevScore !== score) {
+      this.emitKeyspace('zset', eventName, key);
+    }
     return added;
   }
 
   public zscore(key: string, member: string): number | null {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return null;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return null;
+    }
     if (entry.data.type !== 'zset') throw new WrongTypeError();
 
     const zsetData = entry.data as { type: 'zset'; value: SkipList; memberScores: Map<string, number> };
@@ -1557,7 +1731,10 @@ export class StorageEngine {
 
   public zrange(key: string, start: number, stop: number): string[] {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'zset') throw new WrongTypeError();
 
     const zsetData = entry.data as { type: 'zset'; value: SkipList; memberScores: Map<string, number> };
@@ -1571,7 +1748,10 @@ export class StorageEngine {
     stop: number
   ): Array<{ member: string; score: number }> {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'zset') throw new WrongTypeError();
 
     const zsetData = entry.data as { type: 'zset'; value: SkipList; memberScores: Map<string, number> };
@@ -1579,6 +1759,10 @@ export class StorageEngine {
   }
 
   public zrem(key: string, ...members: string[]): number {
+    return this.zremInternal(key, members, 'zrem');
+  }
+
+  private zremInternal(key: string, members: string[], eventName: string = 'zrem'): number {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) return 0;
     if (entry.data.type !== 'zset') throw new WrongTypeError();
@@ -1596,19 +1780,27 @@ export class StorageEngine {
       }
     }
 
-    if (zsetData.memberScores.size === 0) {
-      this.deleteInternal(key, true);
-    }
-
     if (removed > 0) {
       this.logAOF(['ZREM', key, ...members]);
+      this.emitKeyspace('zset', eventName, key);
     }
+
+    if (zsetData.memberScores.size === 0) {
+      this.deleteInternal(key, true);
+      if (removed > 0) {
+        this.emitKeyspace('generic', 'del', key);
+      }
+    }
+
     return removed;
   }
 
   public zcard(key: string): number {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return 0;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return 0;
+    }
     if (entry.data.type !== 'zset') throw new WrongTypeError();
 
     const zsetData = entry.data as { type: 'zset'; value: SkipList; memberScores: Map<string, number> };
@@ -1624,13 +1816,16 @@ export class StorageEngine {
     if (Number.isNaN(next)) {
       throw new Error('ERR resulting score is not a number (NaN)');
     }
-    this.zadd(key, next, member);
+    this.zaddInternal(key, next, member, 'zincrby');
     return next;
   }
 
   public zrank(key: string, member: string): number | null {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return null;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return null;
+    }
     if (entry.data.type !== 'zset') throw new WrongTypeError();
     this.recordAccess(entry);
 
@@ -1652,7 +1847,10 @@ export class StorageEngine {
     stop: number
   ): Array<{ member: string; score: number }> {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'zset') throw new WrongTypeError();
     this.recordAccess(entry);
 
@@ -1685,7 +1883,10 @@ export class StorageEngine {
     const max = parseScoreBound(maxSpec);
 
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'zset') throw new WrongTypeError();
     this.recordAccess(entry);
 
@@ -1698,7 +1899,10 @@ export class StorageEngine {
     const max = parseScoreBound(maxSpec);
 
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return 0;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return 0;
+    }
     if (entry.data.type !== 'zset') throw new WrongTypeError();
     this.recordAccess(entry);
 
@@ -1715,7 +1919,7 @@ export class StorageEngine {
     const zsetData = entry.data as { type: 'zset'; value: SkipList; memberScores: Map<string, number> };
     const items = zsetData.value.getRange(0, count - 1);
     if (items.length > 0) {
-      this.zrem(key, ...items.map((x) => x.member));
+      this.zremInternal(key, items.map((x) => x.member), 'zpopmin');
     }
     return items;
   }
@@ -1728,7 +1932,7 @@ export class StorageEngine {
 
     const items = this.zrevrangeWithScores(key, 0, count - 1);
     if (items.length > 0) {
-      this.zrem(key, ...items.map((x) => x.member));
+      this.zremInternal(key, items.map((x) => x.member), 'zpopmax');
     }
     return items;
   }
@@ -1805,13 +2009,17 @@ export class StorageEngine {
       aofArgs.push(k, v);
     }
     this.logAOF(aofArgs);
+    this.emitKeyspace('module', 'xadd', key);
 
     return addedId;
   }
 
   public xrange(key: string, start: string, end: string, count?: number): StreamEntry[] {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'stream') throw new WrongTypeError();
     this.recordAccess(entry);
     return entry.data.value.range(start, end, count);
@@ -1819,7 +2027,10 @@ export class StorageEngine {
 
   public xrevrange(key: string, end: string, start: string, count?: number): StreamEntry[] {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return [];
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
     if (entry.data.type !== 'stream') throw new WrongTypeError();
     this.recordAccess(entry);
     return entry.data.value.revrange(end, start, count);
@@ -1827,7 +2038,10 @@ export class StorageEngine {
 
   public xlen(key: string): number {
     const entry = this.store.get(key);
-    if (!entry || this.isExpired(key, entry)) return 0;
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return 0;
+    }
     if (entry.data.type !== 'stream') throw new WrongTypeError();
     return entry.data.value.len();
   }
@@ -2007,6 +2221,9 @@ export class StorageEngine {
 
     if (deletedKeys.length > 0) {
       this.logAOF(['DEL', ...deletedKeys]);
+      for (const k of deletedKeys) {
+        this.emitKeyspace('generic', 'del', k);
+      }
     }
     return count;
   }
@@ -2060,12 +2277,14 @@ export class StorageEngine {
     if (expiresAt <= Date.now()) {
       this.deleteInternal(key, true);
       this.logAOF(['DEL', key]);
+      this.emitKeyspace('generic', 'del', key);
       return true;
     }
 
     entry.expiresAt = expiresAt;
     this.addToExpiringList(key, expiresAt);
     this.logAOF(['PEXPIREAT', key, expiresAt.toString()]);
+    this.emitKeyspace('generic', 'expire', key);
     return true;
   }
 
@@ -2092,6 +2311,7 @@ export class StorageEngine {
     this.expires.delete(key);
     this.removeFromExpiringList(key);
     this.logAOF(['PERSIST', key]);
+    this.emitKeyspace('generic', 'persist', key);
     return true;
   }
 
@@ -2529,6 +2749,7 @@ export class StorageEngine {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
       this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
       return null;
     }
 
@@ -2569,6 +2790,7 @@ export class StorageEngine {
       if (isExisted) {
         this.deleteInternal(key, true);
         this.logAOF(['DEL', key]);
+        this.emitKeyspace('generic', 'del', key);
       }
       return;
     }
@@ -2619,6 +2841,7 @@ export class StorageEngine {
     } else {
       this.logAOF(['RESTORE', key, '0', payload, 'REPLACE']);
     }
+    this.emitKeyspace('generic', 'restore', key);
   }
 
   /**
@@ -2862,6 +3085,12 @@ export class StorageEngine {
   }
 
   public bfReserve(key: string, errorRate: number, capacity: number, expansion = 2): boolean {
+    const ok = this.bfReserveInternal(key, errorRate, capacity, expansion);
+    this.emitKeyspace('module', 'bf.reserve', key);
+    return ok;
+  }
+
+  private bfReserveInternal(key: string, errorRate: number, capacity: number, expansion = 2): boolean {
     let entry = this.store.get(key);
     if (entry && !this.isExpired(key, entry)) {
       throw new Error('ERR item exists');
@@ -2882,7 +3111,7 @@ export class StorageEngine {
   public bfAdd(key: string, item: string): boolean {
     let entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
-      this.bfReserve(key, 0.01, 1000);
+      this.bfReserveInternal(key, 0.01, 1000);
       entry = this.store.get(key)!;
     }
     if (entry.data.type !== 'MBbloom--') {
@@ -2891,6 +3120,7 @@ export class StorageEngine {
     const filter = entry.data.value as BloomFilter;
     const added = filter.add(item);
     entry.updatedAt = Date.now();
+    this.emitKeyspace('module', 'bf.add', key);
     return added;
   }
 
@@ -2972,6 +3202,7 @@ export class StorageEngine {
       lfuCounter: LFU_INIT_VAL,
       lfuDecayTime: Date.now(),
     });
+    this.emitKeyspace('module', 'cms.initbydim', key);
     return true;
   }
 
@@ -2990,6 +3221,7 @@ export class StorageEngine {
       lfuCounter: LFU_INIT_VAL,
       lfuDecayTime: Date.now(),
     });
+    this.emitKeyspace('module', 'cms.initbyprob', key);
     return true;
   }
 
@@ -3004,6 +3236,7 @@ export class StorageEngine {
     const sketch = entry.data.value as CountMinSketch;
     const results = sketch.incrByMultiple(items);
     entry.updatedAt = Date.now();
+    this.emitKeyspace('module', 'cms.incrby', key);
     return results;
   }
 
@@ -3055,6 +3288,7 @@ export class StorageEngine {
       destSketch.merge(sketch, weight);
     }
     destEntry.updatedAt = Date.now();
+    this.emitKeyspace('module', 'cms.merge', destKey);
     return true;
   }
 
@@ -3079,6 +3313,7 @@ export class StorageEngine {
       updatedAt: Date.now(),
     });
     this.stats.keysCount++;
+    this.emitKeyspace('module', 'cf.reserve', key);
     return true;
   }
 
@@ -3094,6 +3329,7 @@ export class StorageEngine {
         updatedAt: Date.now(),
       });
       this.stats.keysCount++;
+      this.emitKeyspace('module', 'cf.add', key);
       return true;
     }
     if (entry.data.type !== 'Cuckoo---') {
@@ -3102,6 +3338,7 @@ export class StorageEngine {
     const filter = entry.data.value as CuckooFilter;
     const added = filter.add(item);
     entry.updatedAt = Date.now();
+    this.emitKeyspace('module', 'cf.add', key);
     return added;
   }
 
@@ -3117,6 +3354,7 @@ export class StorageEngine {
         updatedAt: Date.now(),
       });
       this.stats.keysCount++;
+      this.emitKeyspace('module', 'cf.addnx', key);
       return true;
     }
     if (entry.data.type !== 'Cuckoo---') {
@@ -3126,6 +3364,7 @@ export class StorageEngine {
     const added = filter.addNx(item);
     if (added) {
       entry.updatedAt = Date.now();
+      this.emitKeyspace('module', 'cf.addnx', key);
     }
     return added;
   }
@@ -3153,6 +3392,7 @@ export class StorageEngine {
         updatedAt: Date.now(),
       });
       this.stats.keysCount++;
+      this.emitKeyspace('module', 'cf.insert', key);
       return results;
     }
     if (entry.data.type !== 'Cuckoo---') {
@@ -3164,6 +3404,7 @@ export class StorageEngine {
       results.push(filter.add(item));
     }
     entry.updatedAt = Date.now();
+    this.emitKeyspace('module', 'cf.insert', key);
     return results;
   }
 
@@ -3192,6 +3433,7 @@ export class StorageEngine {
     const deleted = filter.delete(item);
     if (deleted) {
       entry.updatedAt = Date.now();
+      this.emitKeyspace('module', 'cf.del', key);
     }
     return deleted;
   }
@@ -3265,6 +3507,7 @@ export class StorageEngine {
       depth.toString(),
       decay.toString(),
     ]);
+    this.emitKeyspace('module', 'topk.reserve', key);
     return true;
   }
 
@@ -3277,6 +3520,7 @@ export class StorageEngine {
     this.recordAccess(entry);
     if (items.length > 0) {
       this.logAOF(['TOPK.ADD', key, ...items]);
+      this.emitKeyspace('module', 'topk.add', key);
     }
     return evicted;
   }
@@ -3297,6 +3541,7 @@ export class StorageEngine {
         flat.push(item, increment.toString());
       }
       this.logAOF(['TOPK.INCRBY', key, ...flat]);
+      this.emitKeyspace('module', 'topk.incrby', key);
     }
     return evicted;
   }
@@ -3377,6 +3622,7 @@ export class StorageEngine {
       lfuDecayTime: now,
     });
     this.logAOF(['TDIGEST.CREATE', key, 'COMPRESSION', compression.toString()]);
+    this.emitKeyspace('module', 'tdigest.create', key);
     return true;
   }
 
@@ -3392,6 +3638,7 @@ export class StorageEngine {
     this.recordAccess(entry);
     if (values.length > 0) {
       this.logAOF(['TDIGEST.ADD', key, ...values.map((v) => v.toString())]);
+      this.emitKeyspace('module', 'tdigest.add', key);
     }
     return true;
   }
@@ -3444,6 +3691,7 @@ export class StorageEngine {
     entry.updatedAt = Date.now();
     this.recordAccess(entry);
     this.logAOF(['TDIGEST.RESET', key]);
+    this.emitKeyspace('module', 'tdigest.reset', key);
     return true;
   }
 
@@ -3528,6 +3776,7 @@ export class StorageEngine {
         this.removeFromExpiringList(destKey);
       }
       this.logTDigestMergeAOF(destKey, srcKeys, options);
+      this.emitKeyspace('module', 'tdigest.merge', destKey);
       return true;
     }
 
@@ -3552,6 +3801,7 @@ export class StorageEngine {
     destEntry.updatedAt = now;
     this.recordAccess(destEntry);
     this.logTDigestMergeAOF(destKey, srcKeys, options);
+    this.emitKeyspace('module', 'tdigest.merge', destKey);
     return true;
   }
 
@@ -3748,6 +3998,7 @@ export class StorageEngine {
       }
     }
     this.logAOF(aofArgs);
+    this.emitKeyspace('module', 'ts.create', key);
     return true;
   }
 
@@ -3825,6 +4076,7 @@ export class StorageEngine {
       }
     }
     this.logAOF(aofArgs);
+    this.emitKeyspace('module', 'ts.add', key);
     return resolvedTs;
   }
 
@@ -3833,6 +4085,7 @@ export class StorageEngine {
   ): Array<{ timestamp: number } | { error: string }> {
     const results: Array<{ timestamp: number } | { error: string }> = [];
     const succeededAof: string[] = [];
+    const succeededKeys: string[] = [];
 
     for (const item of entries) {
       const existing = this.store.get(item.key);
@@ -3854,6 +4107,7 @@ export class StorageEngine {
         this.recordAccess(existing);
         results.push({ timestamp: resolvedTs });
         succeededAof.push(item.key, resolvedTs.toString(), item.value.toString());
+        succeededKeys.push(item.key);
       } catch (err: any) {
         this.trackMemoryEstimate(item.key, existing.data);
         results.push({ error: err?.message ?? String(err) });
@@ -3862,6 +4116,9 @@ export class StorageEngine {
 
     if (succeededAof.length > 0) {
       this.logAOF(['TS.MADD', ...succeededAof]);
+      for (const k of succeededKeys) {
+        this.emitKeyspace('module', 'ts.add', k);
+      }
     }
     return results;
   }
@@ -3951,6 +4208,7 @@ export class StorageEngine {
       }
     }
     this.logAOF(aofArgs);
+    this.emitKeyspace('module', cmdName === 'TS.INCRBY' ? 'ts.incrby' : 'ts.decrby', key);
     return resolvedTs;
   }
 
@@ -4115,6 +4373,7 @@ export class StorageEngine {
     const found = this.getJsonEntryOrNull(key);
     if (!found) {
       this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
       return null;
     }
     this.statsCounters.hits++;
@@ -4213,6 +4472,7 @@ export class StorageEngine {
       });
 
       this.logAOF(['JSON.SET', key, '$', doc.toJsonString()]);
+      this.emitKeyspace('module', 'json.set', key);
       return true;
     }
 
@@ -4223,6 +4483,7 @@ export class StorageEngine {
 
     if (updated) {
       this.logAOF(['JSON.SET', key, normalizedPath, JSON.stringify(parsedValue)]);
+      this.emitKeyspace('module', 'json.set', key);
     }
     return updated;
   }
@@ -4260,6 +4521,7 @@ export class StorageEngine {
     if (normalized === '$') {
       this.deleteInternal(key, true);
       this.logAOF(['JSON.DEL', key, '$']);
+      this.emitKeyspace('module', 'json.del', key);
       return 1;
     }
 
@@ -4270,6 +4532,7 @@ export class StorageEngine {
 
     if (deleted > 0) {
       this.logAOF(['JSON.DEL', key, normalized]);
+      this.emitKeyspace('module', 'json.del', key);
     }
     return deleted;
   }
@@ -4288,6 +4551,7 @@ export class StorageEngine {
 
     if (cleared > 0) {
       this.logAOF(['JSON.CLEAR', key, normalized]);
+      this.emitKeyspace('module', 'json.clear', key);
     }
     return cleared;
   }
@@ -4308,6 +4572,7 @@ export class StorageEngine {
     });
     if (results.some((v) => v !== null)) {
       this.logAOF(['JSON.NUMINCRBY', key, normalized, increment.toString()]);
+      this.emitKeyspace('module', 'json.numincrby', key);
     }
     return results;
   }
@@ -4324,6 +4589,7 @@ export class StorageEngine {
     });
     if (results.some((v) => v !== null)) {
       this.logAOF(['JSON.NUMMULTBY', key, normalized, multiplier.toString()]);
+      this.emitKeyspace('module', 'json.nummultby', key);
     }
     return results;
   }
@@ -4336,6 +4602,7 @@ export class StorageEngine {
     });
     if (results.some((v) => v !== null)) {
       this.logAOF(['JSON.TOGGLE', key, normalized]);
+      this.emitKeyspace('module', 'json.toggle', key);
     }
     return results;
   }
@@ -4352,6 +4619,7 @@ export class StorageEngine {
     });
     if (results.some((v) => v !== null)) {
       this.logAOF(['JSON.STRAPPEND', key, normalized, JSON.stringify(suffix)]);
+      this.emitKeyspace('module', 'json.strappend', key);
     }
     return results;
   }
@@ -4383,6 +4651,7 @@ export class StorageEngine {
         normalized,
         ...parsedValues.map((v) => JSON.stringify(v)),
       ]);
+      this.emitKeyspace('module', 'json.arrappend', key);
     }
     return results;
   }
@@ -4426,6 +4695,7 @@ export class StorageEngine {
         index.toString(),
         ...parsedValues.map((v) => JSON.stringify(v)),
       ]);
+      this.emitKeyspace('module', 'json.arrinsert', key);
     }
     return results;
   }
@@ -4442,6 +4712,7 @@ export class StorageEngine {
     const found = this.getJsonEntryOrNull(key);
     if (!found) {
       this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
       return null;
     }
 
@@ -4452,6 +4723,7 @@ export class StorageEngine {
     });
     if (results.some((v) => v !== undefined)) {
       this.logAOF(['JSON.ARRPOP', key, normalized, index.toString()]);
+      this.emitKeyspace('module', 'json.arrpop', key);
     }
     return results;
   }
@@ -4475,6 +4747,7 @@ export class StorageEngine {
         start.toString(),
         stop.toString(),
       ]);
+      this.emitKeyspace('module', 'json.arrtrim', key);
     }
     return results;
   }

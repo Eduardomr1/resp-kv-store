@@ -9,6 +9,7 @@ import type { TopK } from './topk.ts';
 import type { TDigest } from './tdigest.ts';
 import type { TimeSeries } from './timeseries.ts';
 import type { JsonDocument } from './json.ts';
+import type { KeyspaceNotifier } from '../pubsub/keyspace.ts';
 
 export type RedisDataType = 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream' | 'MBbloom--' | 'CMSketch-' | 'Cuckoo---' | 'TopK-' | 'TDigest--' | 'TSDB-TYPE' | 'ReJSON-RL';
 
@@ -146,6 +147,7 @@ export interface EngineOptions {
   maxmemory?: number;                   // Max memory in bytes (0 = unlimited, default: 0)
   maxmemoryPolicy?: EvictionPolicy;     // Cache eviction policy (default: 'noeviction')
   evictionSampleSize?: number;          // Eviction pool candidate sample size (default: 5)
+  keyspaceNotifier?: KeyspaceNotifier | null; // Optional keyspace/keyevent notification router
 }
 
 export interface StorageStats {
