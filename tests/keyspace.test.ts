@@ -1,5 +1,8 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { PubSubHub } from '../src/pubsub/hub.ts';
 import {
   KeyspaceNotifier,
@@ -14,6 +17,10 @@ import {
 } from '../src/pubsub/keyspace.ts';
 import type { Subscriber } from '../src/pubsub/types.ts';
 import { RESPParser } from '../src/resp/parser.ts';
+import { StorageEngine } from '../src/storage/engine.ts';
+import { OOMError } from '../src/eviction/types.ts';
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 class MockSubscriber implements Subscriber {
   public id: string;
@@ -218,5 +225,300 @@ describe('Keyspace Notifications Flag Parser & KeyspaceNotifier Unit Suite', () 
     assert.equal(notifier.setConfig(''), '');
     assert.equal(notifier.isEnabled(), false);
     assert.equal(notifier.notify('string', 'set', 'alpha'), 0);
+  });
+});
+
+describe('StorageEngine Keyspace Notifications Suite', () => {
+  test('emits notifications for string, generic, collection, stream, and JSON operations', () => {
+    const hub = new PubSubHub();
+    const ksAll = new MockSubscriber('ks-all');
+    const keAll = new MockSubscriber('ke-all');
+    hub.psubscribe(ksAll, '__keyspace@0__:*');
+    hub.psubscribe(keAll, '__keyevent@0__:*');
+
+    const notifier = new KeyspaceNotifier(hub, 'KEA');
+    const engine = new StorageEngine({ keyspaceNotifier: notifier });
+
+    try {
+      // String & generic ops
+      assert.equal(engine.set('str', 'hello'), true);
+      assert.equal(engine.set('str', 'ignored', { nx: true }), false); // No event on failed NX
+      assert.equal(engine.set('str', 'world', { ex: 30 }), true); // set + expire
+      assert.equal(engine.incr('counter'), 1);
+      assert.equal(engine.append('str', '!'), 6);
+      assert.equal(engine.persist('str'), true);
+      assert.equal(engine.del('str', 'nonexistent'), 1);
+
+      // Hash ops (emptying deletes key -> hdel + del)
+      assert.equal(engine.hset('h1', 'f1', 'v1'), 1);
+      assert.equal(engine.hincrby('h1', 'n', 5), 5);
+      assert.equal(engine.hdel('h1', 'f1', 'n'), 2);
+
+      // List ops
+      assert.equal(engine.lpush('l1', 'a'), 1);
+      assert.equal(engine.rpush('l1', 'b'), 2);
+      engine.lset('l1', 0, 'x');
+      assert.equal(engine.lpop('l1')?.toString(), 'x');
+      assert.equal(engine.rpop('l1')?.toString(), 'b');
+
+      // Set ops
+      assert.equal(engine.sadd('s1', 'm1', 'm2'), 2);
+      assert.ok(engine.spop('s1') !== null);
+      const remaining = engine.smembers('s1');
+      assert.equal(engine.srem('s1', ...remaining), 1);
+
+      // ZSet ops
+      assert.equal(engine.zadd('z1', 10, 'alice'), 1);
+      assert.equal(engine.zincrby('z1', 5, 'alice'), 15);
+      assert.equal(engine.zpopmin('z1').length, 1);
+
+      // Stream & JSON ops
+      engine.xadd('st1', '*', [['field', Buffer.from('val')]]);
+      assert.equal(engine.jsonSet('doc1', '$', '{"count":1,"tags":["a"]}'), true);
+      assert.deepEqual(engine.jsonNumIncrBy('doc1', '$.count', 2), [3]);
+      assert.deepEqual(engine.jsonArrAppend('doc1', '$.tags', '"b"'), [2]);
+      assert.equal(engine.jsonDel('doc1', '$.tags'), 1);
+      assert.equal(engine.jsonDel('doc1', '$'), 1);
+
+      const ksEvents = ksAll.decodeMessages().map((m) => ({
+        key: m.channel.replace('__keyspace@0__:', ''),
+        event: m.message,
+      }));
+      const keEvents = keAll.decodeMessages().map((m) => ({
+        event: m.channel.replace('__keyevent@0__:', ''),
+        key: m.message,
+      }));
+
+      const expectedPairs: Array<[string, string]> = [
+        ['str', 'set'],
+        ['str', 'set'],
+        ['str', 'expire'],
+        ['counter', 'incrby'],
+        ['str', 'append'],
+        ['str', 'persist'],
+        ['str', 'del'],
+        ['h1', 'hset'],
+        ['h1', 'hincrby'],
+        ['h1', 'hdel'],
+        ['h1', 'del'],
+        ['l1', 'lpush'],
+        ['l1', 'rpush'],
+        ['l1', 'lset'],
+        ['l1', 'lpop'],
+        ['l1', 'rpop'],
+        ['l1', 'del'],
+        ['s1', 'sadd'],
+        ['s1', 'spop'],
+        ['s1', 'srem'],
+        ['s1', 'del'],
+        ['z1', 'zadd'],
+        ['z1', 'zincrby'],
+        ['z1', 'zpopmin'],
+        ['z1', 'del'],
+        ['st1', 'xadd'],
+        ['doc1', 'json.set'],
+        ['doc1', 'json.numincrby'],
+        ['doc1', 'json.arrappend'],
+        ['doc1', 'json.del'],
+        ['doc1', 'json.del'],
+      ];
+
+      assert.deepEqual(
+        ksEvents,
+        expectedPairs.map(([key, event]) => ({ key, event }))
+      );
+      assert.deepEqual(
+        keEvents,
+        expectedPairs.map(([key, event]) => ({ event, key }))
+      );
+    } finally {
+      engine.close();
+    }
+  });
+
+  test('supports category isolation, key-miss (m), and skips AOF recovery replay', () => {
+    const hub = new PubSubHub();
+    const patSub = new MockSubscriber('pat-sub');
+    hub.psubscribe(patSub, '__key*__:*');
+
+    const notifier = new KeyspaceNotifier(hub, 'KE$');
+    const engine = new StorageEngine({ keyspaceNotifier: notifier });
+
+    try {
+      engine.set('k1', 'v1');
+      engine.hset('h1', 'f', 'v'); // filtered out under KE$
+      engine.del('k1'); // filtered out under KE$
+      assert.equal(engine.get('missing'), null); // filtered out without m
+
+      assert.deepEqual(
+        patSub.decodeMessages().map((m) => [m.channel, m.message]),
+        [
+          ['__keyspace@0__:k1', 'set'],
+          ['__keyevent@0__:set', 'k1'],
+        ]
+      );
+
+      patSub.clear();
+      notifier.setConfig('KEm');
+      assert.equal(engine.get('h1_missing'), null);
+      assert.equal(engine.hget('h1', 'missing_field'), null); // key h1 exists -> not a key miss
+
+      assert.deepEqual(
+        patSub.decodeMessages().map((m) => [m.channel, m.message]),
+        [
+          ['__keyspace@0__:h1_missing', 'missed'],
+          ['__keyevent@0__:missed', 'h1_missing'],
+        ]
+      );
+    } finally {
+      engine.close();
+    }
+
+    // Verify AOF replay on startup does not emit spurious notifications
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'resp-ks-aof-'));
+    const aofPath = path.join(tmpDir, 'test.aof');
+    try {
+      const writer = new StorageEngine({ aofEnabled: true, aofFilePath: aofPath, aofFsyncPolicy: 'always' });
+      writer.set('persisted', 'yes');
+      writer.close();
+
+      patSub.clear();
+      notifier.setConfig('KEA');
+      const recovered = new StorageEngine({
+        aofEnabled: true,
+        aofFilePath: aofPath,
+        aofFsyncPolicy: 'no',
+        keyspaceNotifier: notifier,
+      });
+      try {
+        assert.equal(recovered.get('persisted')?.toString(), 'yes');
+        assert.equal(patSub.frames.length, 0);
+      } finally {
+        recovered.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('emits expired notifications on lazy (passive) and active TTL expiration', async () => {
+    const hub = new PubSubHub();
+    const ksSub = new MockSubscriber('ks-exp');
+    const keSub = new MockSubscriber('ke-exp');
+    hub.psubscribe(ksSub, '__keyspace@0__:*');
+    hub.subscribe(keSub, '__keyevent@0__:expired');
+
+    const notifier = new KeyspaceNotifier(hub, 'KEx');
+    const engine = new StorageEngine({
+      activeExpireIntervalMs: 60000,
+      activeExpireSampleSize: 20,
+      keyspaceNotifier: notifier,
+    });
+
+    try {
+      // 1. Passive (lazy) expiration on access
+      engine.set('lazy_key', 'val', { px: 35 });
+      assert.equal(ksSub.frames.length, 0); // 'set' is filtered out under KEx
+
+      await sleep(60);
+      assert.equal(engine.get('lazy_key'), null);
+
+      assert.deepEqual(ksSub.decodeMessages(), [
+        {
+          kind: 'pmessage',
+          pattern: '__keyspace@0__:*',
+          channel: '__keyspace@0__:lazy_key',
+          message: 'expired',
+        },
+      ]);
+      assert.deepEqual(keSub.decodeMessages(), [
+        {
+          kind: 'message',
+          channel: '__keyevent@0__:expired',
+          message: 'lazy_key',
+        },
+      ]);
+
+      ksSub.clear();
+      keSub.clear();
+
+      // 2. Active probabilistic expiration sweep
+      engine.set('active_key', 'val', { px: 30 });
+      await sleep(60);
+      engine.activeExpireCycle();
+
+      assert.deepEqual(ksSub.decodeMessages(), [
+        {
+          kind: 'pmessage',
+          pattern: '__keyspace@0__:*',
+          channel: '__keyspace@0__:active_key',
+          message: 'expired',
+        },
+      ]);
+      assert.deepEqual(keSub.decodeMessages(), [
+        {
+          kind: 'message',
+          channel: '__keyevent@0__:expired',
+          message: 'active_key',
+        },
+      ]);
+    } finally {
+      engine.close();
+    }
+  });
+
+  test('emits evicted notifications on maxmemory eviction and suppresses events on OOM rollback', async () => {
+    const hub = new PubSubHub();
+    const ksSub = new MockSubscriber('ks-evict');
+    const keSub = new MockSubscriber('ke-evict');
+    hub.psubscribe(ksSub, '__keyspace@0__:*');
+    hub.subscribe(keSub, '__keyevent@0__:evicted');
+
+    const notifier = new KeyspaceNotifier(hub, 'KEe');
+    const engine = new StorageEngine({
+      maxmemory: 150,
+      maxmemoryPolicy: 'allkeys-lru',
+      evictionSampleSize: 10,
+      keyspaceNotifier: notifier,
+    });
+
+    try {
+      engine.set('k1', 'val1'); // ~70 bytes
+      await sleep(15);
+      engine.set('k2', 'val2'); // ~70 bytes (total ~140 <= 150)
+      await sleep(15);
+      assert.equal(engine.get('k1')?.toString(), 'val1'); // k2 becomes LRU
+      await sleep(15);
+
+      engine.set('k3', 'val3'); // triggers eviction of k2
+
+      assert.equal(engine.get('k2'), null);
+      assert.deepEqual(ksSub.decodeMessages(), [
+        {
+          kind: 'pmessage',
+          pattern: '__keyspace@0__:*',
+          channel: '__keyspace@0__:k2',
+          message: 'evicted',
+        },
+      ]);
+      assert.deepEqual(keSub.decodeMessages(), [
+        {
+          kind: 'message',
+          channel: '__keyevent@0__:evicted',
+          message: 'k2',
+        },
+      ]);
+
+      // Verify OOM under noeviction does not emit 'set' or 'evicted'
+      ksSub.clear();
+      keSub.clear();
+      notifier.setConfig('KEA');
+      engine.getMemoryGovernor().setPolicy('noeviction');
+      assert.throws(() => engine.set('k4', 'val4'), OOMError);
+      assert.equal(ksSub.frames.length, 0);
+      assert.equal(keSub.frames.length, 0);
+    } finally {
+      engine.close();
+    }
   });
 });
