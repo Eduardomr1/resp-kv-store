@@ -87,7 +87,8 @@ export class AOFManager {
 
   /**
    * Replays commands from AOF file into the storage engine upon boot,
-   * including polymorphic core types, modules, TimeSeries, and ReJSON-RL (JSON.*).
+   * including polymorphic core types, modules, TimeSeries, ReJSON-RL (JSON.*),
+   * and Vector Similarity Sets (VADD, VREM, VSETATTR).
    */
   public recover(engine: StorageEngine): void {
     if (!fs.existsSync(this.filePath)) return;
@@ -124,7 +125,8 @@ export class AOFManager {
   /**
    * Compaction / AOF Rewrite:
    * Generates a minimal snapshot of current in-memory state (including compacted
-   * JSON.SET snapshots for ReJSON-RL keys) and atomically replaces the log file.
+   * JSON.SET snapshots for ReJSON-RL keys and VADD/RESTORE snapshots for vectorset keys)
+   * and atomically replaces the log file.
    */
   public async rewrite(engine: StorageEngine): Promise<void> {
     if (this.isRewriting) return;

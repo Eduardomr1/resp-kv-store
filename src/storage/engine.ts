@@ -47,6 +47,9 @@ import {
   VectorSetData,
   compileVectorFilter,
   parseVectorAttributes,
+  parseVectorFP32Blob,
+  parseVectorMetric,
+  parseVectorQuantization,
   type VectorInput,
   type VectorAddEntryOptions,
   type VectorSimOptions,
@@ -2789,6 +2792,17 @@ export class StorageEngine {
       const start = parseInt(args[3].toString('utf8'), 10);
       const stop = parseInt(args[4].toString('utf8'), 10);
       this.jsonArrTrim(key, path, start, stop);
+    } else if (cmd === 'VADD' && args.length >= 5) {
+      this.replayRecoveredVAdd(args);
+    } else if (cmd === 'VREM' && args.length >= 3) {
+      const key = args[1].toString('utf8');
+      const element = args[2].toString('utf8');
+      this.vrem(key, element);
+    } else if (cmd === 'VSETATTR' && args.length >= 4) {
+      const key = args[1].toString('utf8');
+      const element = args[2].toString('utf8');
+      const rawJson = args[3].toString('utf8');
+      this.vsetattr(key, element, rawJson);
     } else if (cmd === 'RESTORE' && args.length >= 4) {
       const key = args[1].toString('utf8');
       const ttlMs = Number(args[2].toString('utf8'));
@@ -2874,6 +2888,34 @@ export class StorageEngine {
         case 'ReJSON-RL': {
           const doc = entry.data.value as JsonDocument;
           commands.push(['JSON.SET', key, '$', doc.toJsonString()]);
+          break;
+        }
+
+        case 'vectorset': {
+          const vset = entry.data.value as VectorSetData;
+          const entries = vset.entriesList();
+          if (vset.reduceDim > 0 || entries.length === 0) {
+            const dumped = RDBEncoder.dumpValue(entry.data);
+            commands.push(['RESTORE', key, '0', dumped, 'REPLACE']);
+          } else {
+            for (const item of entries) {
+              const cmdArgs: string[] = [
+                'VADD',
+                key,
+                'VALUES',
+                item.vector.length.toString(),
+                ...item.vector.map((v) => v.toString()),
+                item.element,
+                vset.quantization,
+                'METRIC',
+                vset.metric,
+              ];
+              if (item.attrJson !== null) {
+                cmdArgs.push('SETATTR', item.attrJson);
+              }
+              commands.push(cmdArgs);
+            }
+          }
           break;
         }
 
@@ -4954,6 +4996,58 @@ export class StorageEngine {
   }
 
   // --- Vector Similarity Sets (vectorset / vecset-rl) Methods ---
+
+  private replayRecoveredVAdd(args: Buffer[]): void {
+    const key = args[1]!.toString('utf8');
+    let idx = 2;
+    const options: VectorAddEntryOptions = {};
+
+    if (idx < args.length && args[idx]!.toString('utf8').toUpperCase() === 'REDUCE') {
+      if (idx + 1 >= args.length) return;
+      options.reduceDim = Number(args[idx + 1]!.toString('utf8'));
+      idx += 2;
+    }
+
+    if (idx + 1 >= args.length) return;
+    const mode = args[idx++]!.toString('utf8').toUpperCase();
+    let vector: VectorInput;
+
+    if (mode === 'FP32') {
+      vector = parseVectorFP32Blob(args[idx++]!);
+    } else if (mode === 'VALUES') {
+      const dim = Number(args[idx++]!.toString('utf8'));
+      if (!Number.isInteger(dim) || dim <= 0 || idx + dim >= args.length) return;
+      const arr = new Array<number>(dim);
+      for (let i = 0; i < dim; i++) {
+        arr[i] = Number(args[idx++]!.toString('utf8'));
+      }
+      vector = arr;
+    } else {
+      return;
+    }
+
+    if (idx >= args.length) return;
+    const element = args[idx++]!.toString('utf8');
+
+    while (idx < args.length) {
+      const token = args[idx++]!.toString('utf8').toUpperCase();
+      if (token === 'CAS') {
+        options.cas = true;
+      } else if (token === 'NOQUANT' || token === 'Q8' || token === 'BIN') {
+        options.quantization = parseVectorQuantization(token);
+      } else if (token === 'EF' && idx < args.length) {
+        options.ef = Number(args[idx++]!.toString('utf8'));
+      } else if (token === 'M' && idx < args.length) {
+        options.m = Number(args[idx++]!.toString('utf8'));
+      } else if (token === 'SETATTR' && idx < args.length) {
+        options.setAttr = args[idx++]!.toString('utf8');
+      } else if (token === 'METRIC' && idx < args.length) {
+        options.metric = parseVectorMetric(args[idx++]!.toString('utf8'));
+      }
+    }
+
+    this.vadd(key, vector, element, options);
+  }
 
   private getVectorSetOrNull(key: string): { entry: StorageEntry; vset: VectorSetData } | null {
     const entry = this.store.get(key);
