@@ -12,6 +12,18 @@ import type { JsonDocument } from './json.ts';
 import type { VectorSetData } from './vectorset.ts';
 import type { KeyspaceNotifier } from '../pubsub/keyspace.ts';
 
+export type {
+  VectorMetric,
+  VectorQuantization,
+  VectorInput,
+  VectorSetOptions,
+  VectorAddEntryOptions,
+  VectorSimOptions,
+  VectorSimMatch,
+  VectorEmbRaw,
+  VectorSetInfo,
+} from './vectorset.ts';
+
 export type RedisDataType = 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream' | 'MBbloom--' | 'CMSketch-' | 'Cuckoo---' | 'TopK-' | 'TDigest--' | 'TSDB-TYPE' | 'ReJSON-RL' | 'vectorset';
 
 export class WrongTypeError extends Error {

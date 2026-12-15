@@ -43,6 +43,17 @@ import {
   type JsonSetOptions,
   type JsonFormatOptions,
 } from './json.ts';
+import {
+  VectorSetData,
+  compileVectorFilter,
+  parseVectorAttributes,
+  type VectorInput,
+  type VectorAddEntryOptions,
+  type VectorSimOptions,
+  type VectorSimMatch,
+  type VectorEmbRaw,
+  type VectorSetInfo,
+} from './vectorset.ts';
 import { RDBEncoder, RDBDecoder } from './rdb.ts';
 import {
   type StorageEntry,
@@ -2228,6 +2239,184 @@ export class StorageEngine {
     return count;
   }
 
+  /**
+   * Unlinks one or more keys (non-blocking alias of DEL with distinct keyspace/AOF semantics).
+   */
+  public unlink(...keys: string[]): number {
+    let count = 0;
+    const unlinkedKeys: string[] = [];
+    for (const key of keys) {
+      const entry = this.store.get(key);
+      if (entry && !this.isExpired(key, entry)) {
+        this.deleteInternal(key, false, false);
+        unlinkedKeys.push(key);
+        count++;
+      }
+    }
+    if (unlinkedKeys.length > 0) {
+      this.logAOF(['UNLINK', ...unlinkedKeys]);
+      for (const k of unlinkedKeys) {
+        this.emitKeyspace('generic', 'unlink', k);
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Updates last-access LRU/LFU metadata for one or more existing keys without altering TTL.
+   */
+  public touch(...keys: string[]): number {
+    let touched = 0;
+    for (const key of keys) {
+      const entry = this.store.get(key);
+      if (entry && !this.isExpired(key, entry)) {
+        this.recordAccess(entry);
+        touched++;
+      }
+    }
+    return touched;
+  }
+
+  /**
+   * Returns a random non-expired key from the store, or null if empty.
+   */
+  public randomkey(): string | null {
+    const candidates = Array.from(this.store.keys());
+    while (candidates.length > 0) {
+      const idx = Math.floor(Math.random() * candidates.length);
+      const key = candidates[idx]!;
+      const entry = this.store.get(key);
+      if (entry && !this.isExpired(key, entry)) {
+        return key;
+      }
+      candidates.splice(idx, 1);
+    }
+    return null;
+  }
+
+  /**
+   * Renames `source` to `destination`, overwriting `destination` if it exists and preserving TTL.
+   */
+  public rename(source: string, destination: string): void {
+    const srcEntry = this.store.get(source);
+    if (!srcEntry || this.isExpired(source, srcEntry)) {
+      throw new Error('ERR no such key');
+    }
+    if (source === destination) {
+      return;
+    }
+
+    const destEntry = this.store.get(destination);
+    if (destEntry && !this.isExpired(destination, destEntry)) {
+      this.deleteInternal(destination, false, false);
+    }
+
+    // Move memory estimate from source key name to destination key name.
+    this.reclaimMemoryEstimate(source, srcEntry.data);
+    this.trackMemoryEstimate(destination, srcEntry.data);
+
+    if (srcEntry.data.type === 'TSDB-TYPE') {
+      this.unindexTimeSeriesLabels(source);
+      this.indexTimeSeriesLabels(destination, srcEntry.data.value as TimeSeries);
+    }
+
+    this.store.delete(source);
+    if (this.expires.has(source)) {
+      this.expires.delete(source);
+      this.removeFromExpiringList(source);
+    }
+
+    const now = Date.now();
+    srcEntry.updatedAt = now;
+    this.store.set(destination, srcEntry);
+    if (srcEntry.expiresAt !== null) {
+      this.addToExpiringList(destination, srcEntry.expiresAt);
+    }
+
+    this.logAOF(['RENAME', source, destination]);
+    this.emitKeyspace('generic', 'rename_from', source);
+    this.emitKeyspace('generic', 'rename_to', destination);
+  }
+
+  /**
+   * Renames `source` to `destination` only if `destination` does not already exist.
+   * Returns true if renamed, false if destination already exists.
+   */
+  public renamenx(source: string, destination: string): boolean {
+    const srcEntry = this.store.get(source);
+    if (!srcEntry || this.isExpired(source, srcEntry)) {
+      throw new Error('ERR no such key');
+    }
+    if (source === destination) {
+      return false;
+    }
+    const destEntry = this.store.get(destination);
+    if (destEntry && !this.isExpired(destination, destEntry)) {
+      return false;
+    }
+    this.rename(source, destination);
+    return true;
+  }
+
+  /**
+   * Deep-copies the value and TTL of `source` to `destination`.
+   * Returns true if copied, false if `source` does not exist or `destination` exists without `replace`.
+   */
+  public copy(source: string, destination: string, replace: boolean = false): boolean {
+    const srcEntry = this.store.get(source);
+    if (!srcEntry || this.isExpired(source, srcEntry)) {
+      return false;
+    }
+
+    if (source === destination) {
+      return true;
+    }
+
+    const destEntry = this.store.get(destination);
+    const destExists = destEntry !== undefined && !this.isExpired(destination, destEntry);
+    if (destExists && !replace) {
+      return false;
+    }
+
+    const serialized = RDBEncoder.dumpValue(srcEntry.data);
+    const clonedData = RDBDecoder.restorePayload(serialized);
+
+    if (destExists && destEntry) {
+      this.deleteInternal(destination, false, false);
+    }
+
+    this.trackMemoryEstimate(destination, clonedData);
+    try {
+      this.memoryGovernor.evictIfNeeded();
+    } catch (err) {
+      this.reclaimMemoryEstimate(destination, clonedData);
+      throw err;
+    }
+
+    const now = Date.now();
+    const clonedEntry: StorageEntry = {
+      data: clonedData,
+      expiresAt: srcEntry.expiresAt,
+      createdAt: now,
+      updatedAt: now,
+      lastAccessTime: now,
+      lfuCounter: LFU_INIT_VAL,
+      lfuDecayTime: now,
+    };
+
+    this.store.set(destination, clonedEntry);
+    if (clonedData.type === 'TSDB-TYPE') {
+      this.indexTimeSeriesLabels(destination, clonedData.value as TimeSeries);
+    }
+    if (clonedEntry.expiresAt !== null) {
+      this.addToExpiringList(destination, clonedEntry.expiresAt);
+    }
+
+    this.logAOF(replace ? ['COPY', source, destination, 'REPLACE'] : ['COPY', source, destination]);
+    this.emitKeyspace('generic', 'copy_to', destination);
+    return true;
+  }
+
   public exists(...keys: string[]): number {
     let count = 0;
     for (const key of keys) {
@@ -2940,6 +3129,8 @@ export class StorageEngine {
         return (data.value as TimeSeries).byteSize;
       case 'ReJSON-RL':
         return (data.value as JsonDocument).byteSize;
+      case 'vectorset':
+        return (data.value as VectorSetData).byteSize;
       default:
         return 0;
     }
@@ -3182,6 +3373,8 @@ export class StorageEngine {
         return 'timeseries';
       case 'ReJSON-RL':
         return 'rejson-rl';
+      case 'vectorset':
+        return 'vectorset';
       default:
         return 'raw';
     }
@@ -4758,5 +4951,313 @@ export class StorageEngine {
 
   public jsonObjLen(key: string, path: string = '$'): Array<number | null> | null {
     return this.readJsonDocument(key, (doc) => doc.objLen(path));
+  }
+
+  // --- Vector Similarity Sets (vectorset / vecset-rl) Methods ---
+
+  private getVectorSetOrNull(key: string): { entry: StorageEntry; vset: VectorSetData } | null {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      return null;
+    }
+    if (entry.data.type !== 'vectorset') {
+      throw new WrongTypeError();
+    }
+    return { entry, vset: entry.data.value as VectorSetData };
+  }
+
+  private logVectorAddAOF(
+    key: string,
+    vector: VectorInput,
+    element: string,
+    vset: VectorSetData,
+    setAttr?: string
+  ): void {
+    const aofArgs: string[] = ['VADD', key];
+    if (vset.reduceDim > 0) {
+      aofArgs.push('REDUCE', vset.reduceDim.toString());
+    }
+    aofArgs.push('VALUES', vector.length.toString());
+    for (let i = 0; i < vector.length; i++) {
+      aofArgs.push(vector[i]!.toString());
+    }
+    aofArgs.push(element, vset.quantization, 'METRIC', vset.metric);
+    if (setAttr !== undefined) {
+      aofArgs.push('SETATTR', setAttr === '' ? '' : (vset.getAttr(element) ?? ''));
+    }
+    this.logAOF(aofArgs);
+  }
+
+  public vadd(
+    key: string,
+    vector: VectorInput,
+    element: string,
+    options: VectorAddEntryOptions = {}
+  ): boolean {
+    const existing = this.store.get(key);
+    const isAlive = existing !== undefined && !this.isExpired(key, existing);
+
+    if (!isAlive) {
+      const vset = new VectorSetData({
+        metric: options.metric,
+        quantization: options.quantization,
+        reduceDim: options.reduceDim,
+      });
+      const added = vset.add(element, vector, options);
+      const data: StorageData = { type: 'vectorset', value: vset };
+      this.trackMemoryEstimate(key, data);
+
+      try {
+        this.memoryGovernor.evictIfNeeded();
+      } catch (err) {
+        this.reclaimMemoryEstimate(key, data);
+        throw err;
+      }
+
+      const now = Date.now();
+      this.store.set(key, {
+        data,
+        expiresAt: null,
+        createdAt: now,
+        updatedAt: now,
+        lastAccessTime: now,
+        lfuCounter: LFU_INIT_VAL,
+        lfuDecayTime: now,
+      });
+
+      this.logVectorAddAOF(key, vector, element, vset, options.setAttr);
+      this.emitKeyspace('module', 'vadd', key);
+      return added;
+    }
+
+    if (existing.data.type !== 'vectorset') {
+      throw new WrongTypeError();
+    }
+
+    const vset = existing.data.value as VectorSetData;
+    const prevBytes = vset.byteSize;
+    const prevSnapshot = vset.snapshotEntry(element);
+
+    const added = vset.add(element, vector, options);
+    const delta = vset.byteSize - prevBytes;
+
+    // Record access prior to eviction check so the target entry itself is not favored for eviction
+    this.recordAccess(existing);
+
+    if (delta > 0) {
+      this.statsCounters.memoryEstimateBytes += delta;
+      try {
+        this.memoryGovernor.evictIfNeeded();
+      } catch (err) {
+        this.statsCounters.memoryEstimateBytes = Math.max(
+          0,
+          this.statsCounters.memoryEstimateBytes - delta
+        );
+        vset.restoreEntry(element, prevSnapshot);
+        throw err;
+      }
+    } else if (delta < 0) {
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes + delta
+      );
+    }
+
+    if (this.store.has(key)) {
+      existing.updatedAt = Date.now();
+    }
+    this.logVectorAddAOF(key, vector, element, vset, options.setAttr);
+    this.emitKeyspace('module', 'vadd', key);
+    return added;
+  }
+
+  public vsim(
+    key: string,
+    query: VectorInput | string,
+    options: VectorSimOptions = {}
+  ): VectorSimMatch[] {
+    if (options.count !== undefined && (!Number.isInteger(options.count) || options.count < 1)) {
+      throw new Error('ERR COUNT must be a positive integer');
+    }
+    if (
+      options.epsilon !== undefined &&
+      (!Number.isFinite(options.epsilon) || options.epsilon < 0)
+    ) {
+      throw new Error('ERR EPSILON must be a non-negative finite number');
+    }
+    if (options.ef !== undefined && (!Number.isInteger(options.ef) || options.ef < 1)) {
+      throw new Error('ERR EF must be a positive integer');
+    }
+    if (
+      options.filterEf !== undefined &&
+      (!Number.isInteger(options.filterEf) || options.filterEf < 0)
+    ) {
+      throw new Error('ERR FILTER-EF must be a non-negative integer');
+    }
+    if (options.filter !== undefined) {
+      compileVectorFilter(options.filter);
+    }
+
+    const found = this.getVectorSetOrNull(key);
+    if (!found) {
+      this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
+
+    this.statsCounters.hits++;
+    this.recordAccess(found.entry);
+    return found.vset.sim(query, options);
+  }
+
+  public vcard(key: string): number {
+    const found = this.getVectorSetOrNull(key);
+    if (!found) {
+      this.emitKeyspace('missed', 'missed', key);
+      return 0;
+    }
+    this.statsCounters.hits++;
+    this.recordAccess(found.entry);
+    return found.vset.card();
+  }
+
+  public vrem(key: string, element: string): boolean {
+    const found = this.getVectorSetOrNull(key);
+    if (!found) {
+      return false;
+    }
+
+    const { entry, vset } = found;
+    const prevBytes = vset.byteSize;
+    const removed = vset.rem(element);
+    if (!removed) {
+      this.recordAccess(entry);
+      return false;
+    }
+
+    const delta = prevBytes - vset.byteSize;
+    this.statsCounters.memoryEstimateBytes = Math.max(
+      0,
+      this.statsCounters.memoryEstimateBytes - delta
+    );
+    this.logAOF(['VREM', key, element]);
+    this.emitKeyspace('module', 'vrem', key);
+
+    if (vset.card() === 0) {
+      this.deleteInternal(key, true);
+      this.emitKeyspace('generic', 'del', key);
+    } else {
+      entry.updatedAt = Date.now();
+      this.recordAccess(entry);
+    }
+    return true;
+  }
+
+  public vdim(key: string): number {
+    const found = this.getVectorSetOrNull(key);
+    if (!found) {
+      this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
+      throw new Error('ERR key does not exist');
+    }
+    this.statsCounters.hits++;
+    this.recordAccess(found.entry);
+    return found.vset.dim();
+  }
+
+  public vemb(key: string, element: string): number[] | null {
+    const found = this.getVectorSetOrNull(key);
+    if (!found) {
+      this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
+      return null;
+    }
+    this.statsCounters.hits++;
+    this.recordAccess(found.entry);
+    return found.vset.emb(element);
+  }
+
+  public vembRaw(key: string, element: string): VectorEmbRaw | null {
+    const found = this.getVectorSetOrNull(key);
+    if (!found) {
+      this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
+      return null;
+    }
+    this.statsCounters.hits++;
+    this.recordAccess(found.entry);
+    return found.vset.embRaw(element);
+  }
+
+  public vgetattr(key: string, element: string): string | null {
+    const found = this.getVectorSetOrNull(key);
+    if (!found) {
+      this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
+      return null;
+    }
+    this.statsCounters.hits++;
+    this.recordAccess(found.entry);
+    return found.vset.getAttr(element);
+  }
+
+  public vsetattr(key: string, element: string, rawJson: string): boolean {
+    // Validate JSON syntax before checking key or mutating state
+    parseVectorAttributes(rawJson);
+
+    const found = this.getVectorSetOrNull(key);
+    if (!found) {
+      return false;
+    }
+
+    const { entry, vset } = found;
+    const prevAttr = vset.getAttr(element);
+    const prevBytes = vset.byteSize;
+    const updated = vset.setAttr(element, rawJson);
+    if (!updated) {
+      this.recordAccess(entry);
+      return false;
+    }
+
+    const delta = vset.byteSize - prevBytes;
+    this.recordAccess(entry);
+
+    if (delta > 0) {
+      this.statsCounters.memoryEstimateBytes += delta;
+      try {
+        this.memoryGovernor.evictIfNeeded();
+      } catch (err) {
+        this.statsCounters.memoryEstimateBytes = Math.max(
+          0,
+          this.statsCounters.memoryEstimateBytes - delta
+        );
+        vset.setAttr(element, prevAttr ?? '');
+        throw err;
+      }
+    } else if (delta < 0) {
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes + delta
+      );
+    }
+
+    if (this.store.has(key)) {
+      entry.updatedAt = Date.now();
+    }
+    this.logAOF(['VSETATTR', key, element, rawJson]);
+    this.emitKeyspace('module', 'vsetattr', key);
+    return true;
+  }
+
+  public vinfo(key: string): VectorSetInfo | null {
+    const found = this.getVectorSetOrNull(key);
+    if (!found) {
+      this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
+      return null;
+    }
+    this.statsCounters.hits++;
+    this.recordAccess(found.entry);
+    return found.vset.info();
   }
 }
