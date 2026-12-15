@@ -20,6 +20,14 @@ import {
   type JsonFormatOptions,
   type JsonSetOptions,
 } from './storage/json.ts';
+import {
+  parseVectorFP32Blob,
+  parseVectorMetric,
+  parseVectorQuantization,
+  type VectorInput,
+  type VectorAddEntryOptions,
+  type VectorSimOptions,
+} from './storage/vectorset.ts';
 import { OOMError, type EvictionPolicy } from './eviction/types.ts';
 import { RDBEncoder } from './storage/rdb.ts';
 import { ReplicationManager } from './replication/manager.ts';
@@ -245,6 +253,7 @@ export class TCPServer {
     'JSON.SET', 'JSON.DEL', 'JSON.FORGET', 'JSON.CLEAR',
     'JSON.NUMINCRBY', 'JSON.NUMMULTBY', 'JSON.TOGGLE', 'JSON.STRAPPEND',
     'JSON.ARRAPPEND', 'JSON.ARRINSERT', 'JSON.ARRPOP', 'JSON.ARRTRIM',
+    'VADD', 'VREM', 'VSETATTR',
     'RESTORE'
   ]);
 
@@ -408,6 +417,43 @@ export class TCPServer {
       this.lastCommandMutated = false;
       return RESPSerializer.encodeError(err.message);
     }
+  }
+
+  private parseVectorInputArgs(
+    args: RESPValue[],
+    startIdx: number
+  ): { vector: VectorInput; nextIdx: number } | { error: string } {
+    if (startIdx + 1 >= args.length) {
+      return { error: 'ERR syntax error' };
+    }
+    const mode = (args[startIdx] as any).value.toString('utf8').toUpperCase();
+    if (mode === 'FP32') {
+      const blob = (args[startIdx + 1] as any).value;
+      try {
+        return { vector: parseVectorFP32Blob(blob), nextIdx: startIdx + 2 };
+      } catch (err: any) {
+        return { error: err.message };
+      }
+    }
+    if (mode === 'VALUES') {
+      const dim = TCPServer.parseStrictInt((args[startIdx + 1] as any).value.toString('utf8'));
+      if (dim === null || dim <= 0) {
+        return { error: 'ERR Vector dimension must be a positive integer' };
+      }
+      if (startIdx + 2 + dim > args.length) {
+        return { error: 'ERR syntax error' };
+      }
+      const vec = new Array<number>(dim);
+      for (let i = 0; i < dim; i++) {
+        const val = TCPServer.parseStrictFloat((args[startIdx + 2 + i] as any).value.toString('utf8'));
+        if (val === null) {
+          return { error: 'ERR Vector contains non-finite values' };
+        }
+        vec[i] = val;
+      }
+      return { vector: vec, nextIdx: startIdx + 2 + dim };
+    }
+    return { error: "ERR syntax error: expected 'FP32' or 'VALUES'" };
   }
 
   private touchKeysForCommand(commandName: string, args: RESPValue[]): void {
@@ -3622,6 +3668,357 @@ export class TCPServer {
           return this.handleJsonIntArrayRead(args, commandName, (k, p) =>
             this.engine.jsonObjLen(k, p)
           );
+
+        // =======================
+        // VECTOR SIMILARITY SETS
+        // =======================
+        case 'VADD': {
+          if (args.length < 5) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'vadd' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          let idx = 2;
+          const options: VectorAddEntryOptions = {};
+
+          if (idx < args.length && (args[idx] as any).value.toString('utf8').toUpperCase() === 'REDUCE') {
+            if (idx + 1 >= args.length) {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR syntax error');
+            }
+            const reduceDim = TCPServer.parseStrictInt((args[idx + 1] as any).value.toString('utf8'));
+            if (reduceDim === null || reduceDim <= 0) {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR REDUCE dimension must be a positive integer');
+            }
+            options.reduceDim = reduceDim;
+            idx += 2;
+          }
+
+          const parsedVec = this.parseVectorInputArgs(args, idx);
+          if ('error' in parsedVec) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(parsedVec.error);
+          }
+          idx = parsedVec.nextIdx;
+
+          if (idx >= args.length) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'vadd' command");
+          }
+          const element = (args[idx++] as any).value.toString('utf8');
+
+          while (idx < args.length) {
+            const flag = (args[idx++] as any).value.toString('utf8').toUpperCase();
+            if (flag === 'CAS') {
+              options.cas = true;
+            } else if (flag === 'NOQUANT' || flag === 'Q8' || flag === 'BIN') {
+              const q = parseVectorQuantization(flag);
+              if (options.quantization !== undefined && options.quantization !== q) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR Conflicting quantization flags');
+              }
+              options.quantization = q;
+            } else if (flag === 'EF') {
+              if (idx >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR syntax error');
+              }
+              const ef = TCPServer.parseStrictInt((args[idx++] as any).value.toString('utf8'));
+              if (ef === null || ef < 1) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR EF must be a positive integer');
+              }
+              options.ef = ef;
+            } else if (flag === 'M') {
+              if (idx >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR syntax error');
+              }
+              const m = TCPServer.parseStrictInt((args[idx++] as any).value.toString('utf8'));
+              if (m === null || m < 1) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR M must be a positive integer');
+              }
+              options.m = m;
+            } else if (flag === 'SETATTR') {
+              if (idx >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR syntax error');
+              }
+              options.setAttr = (args[idx++] as any).value.toString('utf8');
+            } else if (flag === 'METRIC') {
+              if (idx >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('ERR syntax error');
+              }
+              try {
+                options.metric = parseVectorMetric((args[idx++] as any).value.toString('utf8'));
+              } catch (err: any) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError(err.message);
+              }
+            } else {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('ERR syntax error');
+            }
+          }
+
+          try {
+            const added = this.engine.vadd(key, parsedVec.vector, element, options);
+            this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeInteger(added ? 1 : 0);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'VSIM': {
+          this.lastCommandMutated = false;
+          if (args.length < 4) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'vsim' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          let idx = 2;
+          let query: VectorInput | string;
+
+          const mode = (args[idx] as any).value.toString('utf8').toUpperCase();
+          if (mode === 'ELE') {
+            if (idx + 1 >= args.length) {
+              return RESPSerializer.encodeError('ERR syntax error');
+            }
+            query = (args[idx + 1] as any).value.toString('utf8');
+            idx += 2;
+          } else {
+            const parsedVec = this.parseVectorInputArgs(args, idx);
+            if ('error' in parsedVec) {
+              return RESPSerializer.encodeError(parsedVec.error);
+            }
+            query = parsedVec.vector;
+            idx = parsedVec.nextIdx;
+          }
+
+          const options: VectorSimOptions = {};
+          while (idx < args.length) {
+            const flag = (args[idx++] as any).value.toString('utf8').toUpperCase();
+            if (flag === 'WITHSCORES') {
+              options.withScores = true;
+            } else if (flag === 'WITHATTRIBS') {
+              options.withAttribs = true;
+            } else if (flag === 'TRUTH') {
+              options.truth = true;
+            } else if (flag === 'NOTHREAD') {
+              options.nothread = true;
+            } else if (flag === 'COUNT') {
+              if (idx >= args.length) return RESPSerializer.encodeError('ERR syntax error');
+              const count = TCPServer.parseStrictInt((args[idx++] as any).value.toString('utf8'));
+              if (count === null || count < 1) {
+                return RESPSerializer.encodeError('ERR COUNT must be a positive integer');
+              }
+              options.count = count;
+            } else if (flag === 'EPSILON') {
+              if (idx >= args.length) return RESPSerializer.encodeError('ERR syntax error');
+              const epsilon = TCPServer.parseStrictFloat((args[idx++] as any).value.toString('utf8'));
+              if (epsilon === null || epsilon < 0) {
+                return RESPSerializer.encodeError('ERR EPSILON must be a non-negative finite number');
+              }
+              options.epsilon = epsilon;
+            } else if (flag === 'EF') {
+              if (idx >= args.length) return RESPSerializer.encodeError('ERR syntax error');
+              const ef = TCPServer.parseStrictInt((args[idx++] as any).value.toString('utf8'));
+              if (ef === null || ef < 1) {
+                return RESPSerializer.encodeError('ERR EF must be a positive integer');
+              }
+              options.ef = ef;
+            } else if (flag === 'FILTER') {
+              if (idx >= args.length) return RESPSerializer.encodeError('ERR syntax error');
+              options.filter = (args[idx++] as any).value.toString('utf8');
+            } else if (flag === 'FILTER-EF') {
+              if (idx >= args.length) return RESPSerializer.encodeError('ERR syntax error');
+              const filterEf = TCPServer.parseStrictInt((args[idx++] as any).value.toString('utf8'));
+              if (filterEf === null || filterEf < 0) {
+                return RESPSerializer.encodeError('ERR FILTER-EF must be a non-negative integer');
+              }
+              options.filterEf = filterEf;
+            } else {
+              return RESPSerializer.encodeError('ERR syntax error');
+            }
+          }
+
+          try {
+            const matches = this.engine.vsim(key, query, options);
+            if (!options.withScores && !options.withAttribs) {
+              return RESPSerializer.encodeArray(matches.map((m) => m.element));
+            }
+            const flat: (string | null)[] = [];
+            for (const m of matches) {
+              flat.push(m.element);
+              if (options.withScores) {
+                flat.push(TCPServer.formatFloat(m.score));
+              }
+              if (options.withAttribs) {
+                flat.push(m.attributes);
+              }
+            }
+            return RESPSerializer.encodeArray(flat);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'VCARD': {
+          this.lastCommandMutated = false;
+          if (args.length !== 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'vcard' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          try {
+            return RESPSerializer.encodeInteger(this.engine.vcard(key));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'VREM': {
+          if (args.length !== 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'vrem' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const element = (args[2] as any).value.toString('utf8');
+          try {
+            const removed = this.engine.vrem(key, element);
+            if (!removed) this.lastCommandMutated = false;
+            else this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeInteger(removed ? 1 : 0);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'VDIM': {
+          this.lastCommandMutated = false;
+          if (args.length !== 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'vdim' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          try {
+            return RESPSerializer.encodeInteger(this.engine.vdim(key));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'VEMB': {
+          this.lastCommandMutated = false;
+          if (args.length !== 3 && args.length !== 4) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'vemb' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const element = (args[2] as any).value.toString('utf8');
+          let rawMode = false;
+          if (args.length === 4) {
+            if ((args[3] as any).value.toString('utf8').toUpperCase() !== 'RAW') {
+              return RESPSerializer.encodeError('ERR syntax error');
+            }
+            rawMode = true;
+          }
+          try {
+            if (rawMode) {
+              const raw = this.engine.vembRaw(key, element);
+              if (!raw) return RESP_CONSTANTS.NULL_BULK;
+              const arr: (string | Buffer)[] = [
+                raw.quantization.toLowerCase(),
+                raw.data,
+                TCPServer.formatFloat(raw.norm),
+              ];
+              if (raw.scale !== undefined) {
+                arr.push(TCPServer.formatFloat(raw.scale));
+              }
+              return RESPSerializer.encodeArray(arr);
+            }
+            const vec = this.engine.vemb(key, element);
+            if (!vec) return RESP_CONSTANTS.NULL_BULK;
+            return RESPSerializer.encodeArray(vec.map((v) => TCPServer.formatFloat(v)));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'VGETATTR': {
+          this.lastCommandMutated = false;
+          if (args.length !== 3) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'vgetattr' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const element = (args[2] as any).value.toString('utf8');
+          try {
+            const attr = this.engine.vgetattr(key, element);
+            return RESPSerializer.encodeBulkString(attr);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'VSETATTR': {
+          if (args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'vsetattr' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const element = (args[2] as any).value.toString('utf8');
+          const rawJson = (args[3] as any).value.toString('utf8');
+          try {
+            const updated = this.engine.vsetattr(key, element, rawJson);
+            if (!updated) this.lastCommandMutated = false;
+            else this.lastMutatedKeys = [key];
+            return RESPSerializer.encodeInteger(updated ? 1 : 0);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'VINFO': {
+          this.lastCommandMutated = false;
+          if (args.length !== 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'vinfo' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          try {
+            const info = this.engine.vinfo(key);
+            if (!info) return RESP_CONSTANTS.NULL_BULK;
+            return RESPSerializer.encodeArray([
+              'quant-type',
+              info.quantType,
+              'vector-dim',
+              info.vectorDim,
+              'size',
+              info.size,
+              'metric',
+              info.metric,
+              'reduce-dim',
+              info.reduceDim,
+              'attributes-count',
+              info.attributesCount,
+              'memory-usage',
+              info.memoryUsage,
+            ]);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
 
         // =======================
         // KEY & DB MANAGEMENT

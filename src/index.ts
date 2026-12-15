@@ -17,6 +17,7 @@ async function main() {
   console.log(`[RESP KV-Store] Server ready. Test using:`);
   console.log(`  redis-cli -p ${port} PING`);
   console.log(`  or via telnet/netcat: telnet ${host} ${port}`);
+  console.log(`  Vector Similarity Sets enabled (VADD, VSIM, VCARD, VREM, VDIM, VEMB, VGETATTR, VSETATTR, VINFO)`);
 
   const shutdown = async (signal: string) => {
     console.log(`\nReceived ${signal}. Shutting down gracefully...`);
