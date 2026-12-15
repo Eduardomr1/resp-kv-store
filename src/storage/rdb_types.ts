@@ -37,6 +37,7 @@ export const RDB_MODULE_TOPK = 'TopK-';
 export const RDB_MODULE_TDIGEST = 'TDigest--';
 export const RDB_MODULE_TIMESERIES = 'TSDB-TYPE';
 export const RDB_MODULE_REJSON = 'ReJSON-RL';
+export const RDB_MODULE_VECTORSET = 'vecset-rl';
 
 // Standard Length Encoding Types
 export const RDB_6BITLEN = 0;

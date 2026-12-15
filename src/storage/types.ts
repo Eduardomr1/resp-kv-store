@@ -9,9 +9,10 @@ import type { TopK } from './topk.ts';
 import type { TDigest } from './tdigest.ts';
 import type { TimeSeries } from './timeseries.ts';
 import type { JsonDocument } from './json.ts';
+import type { VectorSetData } from './vectorset.ts';
 import type { KeyspaceNotifier } from '../pubsub/keyspace.ts';
 
-export type RedisDataType = 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream' | 'MBbloom--' | 'CMSketch-' | 'Cuckoo---' | 'TopK-' | 'TDigest--' | 'TSDB-TYPE' | 'ReJSON-RL';
+export type RedisDataType = 'string' | 'hash' | 'list' | 'set' | 'zset' | 'stream' | 'MBbloom--' | 'CMSketch-' | 'Cuckoo---' | 'TopK-' | 'TDigest--' | 'TSDB-TYPE' | 'ReJSON-RL' | 'vectorset';
 
 export class WrongTypeError extends Error {
   constructor() {
@@ -86,6 +87,11 @@ export interface JsonData {
   value: JsonDocument;
 }
 
+export interface VectorSetStorageData {
+  type: 'vectorset';
+  value: VectorSetData;
+}
+
 export type StorageData =
   | StringData
   | HashData
@@ -99,7 +105,8 @@ export type StorageData =
   | TopKData
   | TDigestData
   | TimeSeriesData
-  | JsonData;
+  | JsonData
+  | VectorSetStorageData;
 
 export interface StorageEntry {
   data: StorageData;
