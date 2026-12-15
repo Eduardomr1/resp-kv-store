@@ -1,5 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
 import { Buffer } from 'node:buffer';
 import {
   VectorSetData,
@@ -13,6 +17,11 @@ import {
 import { StorageEngine } from '../src/storage/engine.ts';
 import { WrongTypeError } from '../src/storage/types.ts';
 import { OOMError } from '../src/eviction/types.ts';
+import { RDBEncoder, RDBDecoder } from '../src/storage/rdb.ts';
+import { CorruptRDBError } from '../src/storage/rdb_types.ts';
+import { TCPServer } from '../src/server.ts';
+import { RESPParser } from '../src/resp/parser.ts';
+import { RESPSerializer } from '../src/resp/serializer.ts';
 import { PubSubHub } from '../src/pubsub/hub.ts';
 import { KeyspaceNotifier } from '../src/pubsub/keyspace.ts';
 
@@ -460,6 +469,454 @@ describe('StorageEngine VectorSet Lifecycle Suite', () => {
       assert.equal(tiny.vcard('oom:fit'), 1);
     } finally {
       tiny.close();
+    }
+  });
+});
+
+describe('VectorSet RDB, DUMP/RESTORE & AOF Persistence Suite', () => {
+  const makeTmp = (prefix: string, ext: string) =>
+    path.join(
+      os.tmpdir(),
+      `resp_kv_vec_${prefix}_${Date.now()}_${process.pid}_${Math.random().toString(36).slice(2, 8)}.${ext}`
+    );
+  const cleanup = (p: string) => {
+    if (fs.existsSync(p)) {
+      try {
+        fs.unlinkSync(p);
+      } catch {}
+    }
+  };
+
+  it('persists and reloads vectorsets across RDB v11 snapshots with TTL and corruption checks', () => {
+    const rdbFile = makeTmp('snapshot', 'rdb');
+    const src = new StorageEngine();
+    const dst = new StorageEngine();
+
+    try {
+      const futureExp = Date.now() + 180_000;
+      src.vadd('rdb:cos', [1, 0, 0], 'doc1', {
+        metric: 'COSINE',
+        quantization: 'NOQUANT',
+        setAttr: JSON.stringify({ topic: 'systems', rank: 1 }),
+      });
+      src.vadd('rdb:cos', [0.8, 0.6, 0], 'doc2', {
+        setAttr: JSON.stringify({ topic: 'ai', rank: 2 }),
+      });
+      src.pexpireat('rdb:cos', futureExp);
+
+      src.vadd('rdb:q8', [3, 4], 'pt1', { metric: 'L2', quantization: 'Q8' });
+      src.vadd('rdb:bin', [1, -1, 1, -1], 'b1', { metric: 'DOT', quantization: 'BIN' });
+      src.vadd('rdb:red', [1, 0, 1, 0, 1, 0], 'r1', { reduceDim: 3 });
+
+      RDBEncoder.save(rdbFile, src);
+      assert.equal(RDBDecoder.load(rdbFile, dst), true);
+
+      assert.equal(dst.type('rdb:cos'), 'vectorset');
+      assert.equal(dst.objectEncoding('rdb:cos'), 'vectorset');
+      assert.equal(dst.pexpiretime('rdb:cos'), futureExp);
+      assert.equal(dst.vcard('rdb:cos'), 2);
+      assert.equal(dst.vdim('rdb:cos'), 3);
+      assert.equal(dst.vgetattr('rdb:cos', 'doc1'), '{"topic":"systems","rank":1}');
+      assert.deepEqual(
+        dst.vsim('rdb:cos', [1, 0, 0], { filter: '.topic == "ai"' }).map((m) => m.element),
+        ['doc2']
+      );
+
+      assert.equal(dst.vinfo('rdb:q8')!.quantType, 'q8');
+      assert.equal(dst.vinfo('rdb:q8')!.metric, 'l2');
+      assert.equal(dst.vinfo('rdb:bin')!.quantType, 'bin');
+      assert.equal(dst.vinfo('rdb:bin')!.metric, 'dot');
+      assert.equal(dst.vinfo('rdb:red')!.reduceDim, 3);
+      assert.equal(dst.vinfo('rdb:red')!.inputDim, 6);
+      assert.equal(dst.vsim('rdb:red', [1, 0, 1, 0, 1, 0])[0]!.element, 'r1');
+
+      const rdbBuf = RDBEncoder.encode(src);
+      const tampered = Buffer.from(rdbBuf);
+      tampered[tampered.length - 12]! ^= 0xff;
+      const errTarget = new StorageEngine();
+      try {
+        assert.throws(() => RDBDecoder.decode(tampered, errTarget), CorruptRDBError);
+      } finally {
+        errTarget.close();
+      }
+    } finally {
+      src.close();
+      dst.close();
+      cleanup(rdbFile);
+    }
+  });
+
+  it('supports DUMP and RESTORE with REPLACE, ABSTTL, BUSYKEY, and checksum rejection', () => {
+    const engine = new StorageEngine();
+    try {
+      engine.vadd('dump:vec', [0.5, 0.5, 0.707], 'alpha', {
+        metric: 'COSINE',
+        quantization: 'Q8',
+        setAttr: '{"tag":"v1"}',
+      });
+      const payload = engine.dump('dump:vec');
+      assert.ok(payload && payload.length > 11);
+
+      engine.restore('dump:clone', 30_000, payload);
+      assert.equal(engine.type('dump:clone'), 'vectorset');
+      assert.equal(engine.objectEncoding('dump:clone'), 'vectorset');
+      assert.equal(engine.vgetattr('dump:clone', 'alpha'), '{"tag":"v1"}');
+      assert.ok(engine.pttl('dump:clone') > 1000 && engine.pttl('dump:clone') <= 30_000);
+
+      assert.throws(() => engine.restore('dump:clone', 0, payload), /BUSYKEY/);
+
+      engine.vadd('dump:v2', [1, 0], 'beta', { metric: 'L2' });
+      const v2Payload = engine.dump('dump:v2')!;
+      const absFuture = Date.now() + 90_000;
+      engine.restore('dump:clone', absFuture, v2Payload, { replace: true, absttl: true });
+      assert.equal(engine.pexpiretime('dump:clone'), absFuture);
+      assert.equal(engine.vdim('dump:clone'), 2);
+      assert.equal(engine.vinfo('dump:clone')!.metric, 'l2');
+
+      const badPayload = Buffer.from(payload);
+      badPayload[4]! ^= 0x55;
+      assert.throws(
+        () => engine.restore('dump:clone', 0, badPayload, { replace: true }),
+        CorruptRDBError
+      );
+    } finally {
+      engine.close();
+    }
+  });
+
+  it('recovers VADD/VREM/VSETATTR commands via AOF replay and compacts cleanly via BGREWRITEAOF', async () => {
+    const aofPath = makeTmp('appendonly', 'aof');
+    const e1 = new StorageEngine({
+      aofEnabled: true,
+      aofFilePath: aofPath,
+      aofFsyncPolicy: 'always',
+    });
+
+    try {
+      e1.vadd('aof:cos', [1, 0, 0], 'keep1', { metric: 'COSINE', quantization: 'NOQUANT' });
+      for (let i = 0; i < 15; i++) {
+        e1.vadd('aof:cos', [0.5, i * 0.01, 0], 'keep1');
+        e1.vsetattr('aof:cos', 'keep1', JSON.stringify({ step: i }));
+      }
+      e1.vadd('aof:cos', [0, 1, 0], 'drop1', { setAttr: '{"tmp":true}' });
+      e1.vrem('aof:cos', 'drop1');
+
+      e1.vadd('aof:q8', [2, -4, 6], 'qitem', { metric: 'L2', quantization: 'Q8' });
+      e1.vadd('aof:bin', [1, -1, 1, 1], 'bitem', { metric: 'DOT', quantization: 'BIN' });
+      e1.vadd('aof:red', [1, 0, 1, 0, 0, 1], 'ritem', { reduceDim: 2 });
+      e1.executeRecoveredCommand([
+        Buffer.from('VADD'),
+        Buffer.from('aof:fp32'),
+        Buffer.from('FP32'),
+        encodeVectorFP32Blob([0.25, -0.5, 0.75]),
+        Buffer.from('f1'),
+        Buffer.from('SETATTR'),
+        Buffer.from('{"src":"fp32"}'),
+      ]);
+
+      e1.vadd('aof:gone', [1, 2], 'only');
+      e1.vrem('aof:gone', 'only');
+    } finally {
+      e1.close();
+    }
+
+    const eReplay = new StorageEngine({
+      aofEnabled: true,
+      aofFilePath: aofPath,
+      aofFsyncPolicy: 'always',
+    });
+    let bloatedSize = 0;
+    let compactedSize = 0;
+
+    try {
+      assert.equal(eReplay.type('aof:gone'), 'none');
+      assert.equal(eReplay.vcard('aof:cos'), 1);
+      assert.equal(eReplay.vgetattr('aof:cos', 'keep1'), '{"step":14}');
+      assert.equal(eReplay.vinfo('aof:q8')!.quantType, 'q8');
+      assert.equal(eReplay.vinfo('aof:bin')!.quantType, 'bin');
+      assert.equal(eReplay.vinfo('aof:red')!.reduceDim, 2);
+
+      bloatedSize = fs.statSync(aofPath).size;
+      await eReplay.getAOF()!.rewrite(eReplay);
+      compactedSize = fs.statSync(aofPath).size;
+      assert.ok(compactedSize < bloatedSize, `Expected ${compactedSize} < ${bloatedSize}`);
+    } finally {
+      eReplay.close();
+    }
+
+    const eCompacted = new StorageEngine({
+      aofEnabled: true,
+      aofFilePath: aofPath,
+      aofFsyncPolicy: 'no',
+    });
+
+    try {
+      assert.equal(eCompacted.type('aof:cos'), 'vectorset');
+      assert.equal(eCompacted.vcard('aof:cos'), 1);
+      assert.equal(eCompacted.vgetattr('aof:cos', 'keep1'), '{"step":14}');
+      assert.ok(Math.abs(eCompacted.vemb('aof:cos', 'keep1')![1]! - 0.14) < 1e-6);
+      assert.equal(eCompacted.vinfo('aof:q8')!.quantType, 'q8');
+      assert.equal(eCompacted.vinfo('aof:bin')!.quantType, 'bin');
+      assert.deepEqual(eCompacted.vemb('aof:bin', 'bitem'), [1, -1, 1, 1]);
+      assert.equal(eCompacted.vinfo('aof:red')!.reduceDim, 2);
+      assert.equal(eCompacted.vinfo('aof:red')!.inputDim, 6);
+      assert.equal(eCompacted.vgetattr('aof:fp32', 'f1'), '{"src":"fp32"}');
+      assert.ok(Math.abs(eCompacted.vemb('aof:fp32', 'f1')![0]! - 0.25) < 1e-6);
+    } finally {
+      eCompacted.close();
+      cleanup(aofPath);
+    }
+  });
+});
+
+describe('Server TCP VectorSet Integration Suite', () => {
+  it('executes full suite of V* commands, introspection, DUMP/RESTORE, and OCC transactions over live TCP socket', async () => {
+    const port = 16490;
+    const server = new TCPServer({ port, host: '127.0.0.1' });
+    await server.start();
+
+    const createClient = async () => {
+      const socket = net.createConnection({ port, host: '127.0.0.1' });
+      await new Promise<void>((resolve, reject) => {
+        socket.once('connect', resolve);
+        socket.once('error', reject);
+      });
+      const parser = new RESPParser();
+      const responses: any[] = [];
+      socket.on('data', (chunk) => {
+        parser.feed(chunk);
+        for (const frame of parser.parse()) {
+          responses.push(frame);
+        }
+      });
+      const send = async (cmds: (string | Buffer)[]) => {
+        const target = responses.length + 1;
+        socket.write(RESPSerializer.encodeArray(cmds));
+        while (responses.length < target) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        return responses[target - 1];
+      };
+      return { socket, send };
+    };
+
+    const c1 = await createClient();
+    const c2 = await createClient();
+
+    try {
+      // 1. VADD (VALUES, FP32, CAS, EF, M, SETATTR, METRIC, NOQUANT/Q8/BIN, REDUCE)
+      assert.equal(
+        (
+          await c1.send([
+            'VADD',
+            'vec:catalog',
+            'VALUES',
+            '3',
+            '1',
+            '0',
+            '0',
+            'item:1',
+            'CAS',
+            'NOQUANT',
+            'EF',
+            '64',
+            'M',
+            '16',
+            'METRIC',
+            'COSINE',
+            'SETATTR',
+            '{"category":"books","price":15,"tags":["sys"]}',
+          ])
+        ).value,
+        1
+      );
+      assert.equal(
+        (
+          await c1.send([
+            'VADD',
+            'vec:catalog',
+            'FP32',
+            encodeVectorFP32Blob([0.9, 0.4, 0]),
+            'item:2',
+            'SETATTR',
+            '{"category":"books","price":40,"tags":["ml"]}',
+          ])
+        ).value,
+        1
+      );
+      assert.equal(
+        (
+          await c1.send([
+            'VADD',
+            'vec:catalog',
+            'VALUES',
+            '3',
+            '0',
+            '1',
+            '0',
+            'item:3',
+            'SETATTR',
+            '{"category":"games","price":20}',
+          ])
+        ).value,
+        1
+      );
+      // Updating existing element returns 0
+      assert.equal(
+        (await c1.send(['VADD', 'vec:catalog', 'VALUES', '3', '1', '0', '0', 'item:1'])).value,
+        0
+      );
+
+      // 2. VCARD, VDIM, VEMB (default + RAW), VGETATTR, VSETATTR
+      assert.equal((await c1.send(['VCARD', 'vec:catalog'])).value, 3);
+      assert.equal((await c1.send(['VDIM', 'vec:catalog'])).value, 3);
+
+      const emb = await c1.send(['VEMB', 'vec:catalog', 'item:1']);
+      assert.equal(emb.type, 'array');
+      assert.deepEqual(
+        emb.value.map((x: any) => x.value.toString('utf8')),
+        ['1', '0', '0']
+      );
+
+      const embRaw = await c1.send(['VEMB', 'vec:catalog', 'item:1', 'RAW']);
+      assert.equal(embRaw.type, 'array');
+      assert.equal(embRaw.value[0].value.toString('utf8'), 'noquant');
+      assert.equal(embRaw.value[1].value.length, 12);
+      assert.equal(embRaw.value[2].value.toString('utf8'), '1');
+
+      assert.equal((await c1.send(['VEMB', 'vec:catalog', 'missing'])).type, 'null');
+      assert.equal(
+        (await c1.send(['VGETATTR', 'vec:catalog', 'item:1'])).value.toString('utf8'),
+        '{"category":"books","price":15,"tags":["sys"]}'
+      );
+      assert.equal(
+        (await c1.send(['VSETATTR', 'vec:catalog', 'item:3', '{"category":"games","price":12}'])).value,
+        1
+      );
+      assert.equal((await c1.send(['VSETATTR', 'vec:catalog', 'missing', '{}'])).value, 0);
+
+      // 3. VSIM (VALUES, FP32, ELE, WITHSCORES, WITHATTRIBS, COUNT, EPSILON, FILTER, TRUTH, NOTHREAD)
+      const simBasic = await c1.send(['VSIM', 'vec:catalog', 'VALUES', '3', '1', '0', '0', 'COUNT', '2']);
+      assert.deepEqual(
+        simBasic.value.map((x: any) => x.value.toString('utf8')),
+        ['item:1', 'item:2']
+      );
+
+      const simFiltered = await c1.send([
+        'VSIM',
+        'vec:catalog',
+        'FP32',
+        encodeVectorFP32Blob([0.95, 0.3, 0]),
+        'WITHSCORES',
+        'WITHATTRIBS',
+        'FILTER',
+        '.category == "books" and .price < 25',
+        'FILTER-EF',
+        '10',
+        'TRUTH',
+        'NOTHREAD',
+      ]);
+      assert.equal(simFiltered.value.length, 3);
+      assert.equal(simFiltered.value[0].value.toString('utf8'), 'item:1');
+      assert.ok(Number(simFiltered.value[1].value.toString('utf8')) > 0.9);
+      assert.equal(
+        simFiltered.value[2].value.toString('utf8'),
+        '{"category":"books","price":15,"tags":["sys"]}'
+      );
+
+      const simEle = await c1.send([
+        'VSIM',
+        'vec:catalog',
+        'ELE',
+        'item:3',
+        'WITHSCORES',
+        'EPSILON',
+        '0.01',
+      ]);
+      assert.deepEqual(
+        simEle.value.map((x: any) => x.value.toString('utf8')),
+        ['item:3', '1']
+      );
+
+      // 4. VINFO & Redis Introspection (TYPE, OBJECT ENCODING, MEMORY USAGE) & DUMP/RESTORE
+      const vinfo = await c1.send(['VINFO', 'vec:catalog']);
+      assert.equal(vinfo.type, 'array');
+      const infoMap: Record<string, string | number> = {};
+      for (let i = 0; i < vinfo.value.length; i += 2) {
+        const k = vinfo.value[i].value.toString('utf8');
+        const vNode = vinfo.value[i + 1];
+        infoMap[k] = vNode.type === 'integer' ? vNode.value : vNode.value.toString('utf8');
+      }
+      assert.equal(infoMap['quant-type'], 'noquant');
+      assert.equal(infoMap['vector-dim'], 3);
+      assert.equal(infoMap['size'], 3);
+      assert.equal(infoMap['metric'], 'cosine');
+      assert.equal(infoMap['attributes-count'], 3);
+      assert.ok((infoMap['memory-usage'] as number) > 0);
+      assert.equal((await c1.send(['VINFO', 'vec:missing'])).type, 'null');
+
+      assert.equal((await c1.send(['TYPE', 'vec:catalog'])).value, 'vectorset');
+      assert.equal(
+        (await c1.send(['OBJECT', 'ENCODING', 'vec:catalog'])).value.toString('utf8'),
+        'vectorset'
+      );
+      const rMem = await c1.send(['MEMORY', 'USAGE', 'vec:catalog']);
+      assert.equal(rMem.type, 'integer');
+      assert.ok(rMem.value > 0);
+
+      const rDump = await c1.send(['DUMP', 'vec:catalog']);
+      assert.equal(rDump.type, 'bulk_string');
+      assert.equal((await c1.send(['RESTORE', 'vec:catalog:copy', '0', rDump.value])).value, 'OK');
+      assert.equal((await c1.send(['VCARD', 'vec:catalog:copy'])).value, 3);
+
+      // 5. Q8 / BIN / REDUCE via TCP
+      assert.equal(
+        (await c1.send(['VADD', 'vec:q8', 'VALUES', '3', '1', '2', '3', 'q1', 'Q8', 'METRIC', 'L2'])).value,
+        1
+      );
+      const q8Raw = await c1.send(['VEMB', 'vec:q8', 'q1', 'RAW']);
+      assert.equal(q8Raw.value.length, 4);
+      assert.equal(q8Raw.value[0].value.toString('utf8'), 'q8');
+      assert.equal(q8Raw.value[1].value.length, 3);
+      assert.equal(
+        (await c1.send(['VADD', 'vec:bin', 'VALUES', '4', '1', '-1', '1', '-1', 'b1', 'BIN', 'METRIC', 'DOT'])).value,
+        1
+      );
+      const binRaw = await c1.send(['VEMB', 'vec:bin', 'b1', 'RAW']);
+      assert.equal(binRaw.value[0].value.toString('utf8'), 'bin');
+      assert.equal(binRaw.value[1].value.length, 1);
+      assert.equal(
+        (await c1.send(['VADD', 'vec:red', 'REDUCE', '2', 'VALUES', '4', '1', '0', '1', '0', 'r1'])).value,
+        1
+      );
+      assert.equal((await c1.send(['VDIM', 'vec:red'])).value, 2);
+
+      // 6. WATCH + MULTI/EXEC OCC abort on concurrent VADD / VSETATTR / VREM
+      assert.equal((await c1.send(['WATCH', 'vec:catalog'])).value, 'OK');
+      assert.equal((await c1.send(['MULTI'])).value, 'OK');
+      assert.equal((await c1.send(['VREM', 'vec:catalog', 'item:2'])).value, 'QUEUED');
+
+      await c2.send(['VSETATTR', 'vec:catalog', 'item:2', '{"category":"books","price":99}']);
+      const aborted = await c1.send(['EXEC']);
+      assert.equal(aborted.type, 'null');
+      assert.equal((await c1.send(['VCARD', 'vec:catalog'])).value, 3);
+
+      // 7. VREM emptying & WRONGTYPE / error handling
+      assert.equal((await c1.send(['VREM', 'vec:q8', 'q1'])).value, 1);
+      assert.equal((await c1.send(['VREM', 'vec:q8', 'q1'])).value, 0);
+      assert.equal((await c1.send(['TYPE', 'vec:q8'])).value, 'none');
+
+      await c1.send(['SET', 'plain:str', 'abc']);
+      const wrongRes = await c1.send(['VCARD', 'plain:str']);
+      assert.equal(wrongRes.type, 'error');
+      assert.match(wrongRes.value, /^WRONGTYPE/);
+
+      const badFilter = await c1.send(['VSIM', 'vec:catalog', 'VALUES', '3', '1', '0', '0', 'FILTER', '(']);
+      assert.equal(badFilter.type, 'error');
+    } finally {
+      c1.socket.destroy();
+      c2.socket.destroy();
+      await server.stop();
     }
   });
 });
