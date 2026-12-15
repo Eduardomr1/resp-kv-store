@@ -36,6 +36,7 @@ Engineered with **Systems & Backend Core Engineering** standards: full binary sa
 |  - List (Buffer[] + BlockingManager)    - Set (Set<string>)                       |
 |  - Sorted Set (Probabilistic SkipList, p=0.25, MaxLevel=16)                       |
 |  - TimeSeries (TSDB-TYPE) & Streams     - RedisJSON (ReJSON-RL + JSONPath)        |
+|  - Vector Similarity Sets (vecset-rl: COSINE / L2 / DOT, NOQUANT / Q8 / BIN)      |
 |  - Probabilistic Modules (Bloom, CMS, Cuckoo, TopK, T-Digest, HyperLogLog)        |
 +-----------------------------------------+-----------------------------------------+
         |                                 |                                 |
@@ -113,13 +114,13 @@ Engineered with **Systems & Backend Core Engineering** standards: full binary sa
 - **AOF (Append-Only File)**:
   - Write-Ahead Log serialized in native RESP format.
   - Configurable sync policies: `always` (fsync per command), `everysec` (async flush every second), and `no` (OS-managed).
-  - Atomic background rewrite (`BGREWRITEAOF`) via temporary file and atomic rename for compaction, preserving probabilistic structures (`MBbloom--`, `CMSketch-`, `Cuckoo---`, `TopK-`, `TDigest--`), time series (`TSDB-TYPE`), JSON documents (`ReJSON-RL` compacted to `JSON.SET`), and `Streams` without state loss.
-  - Automatic replay on server restart (including `JSON.*` and binary `RESTORE` commands).
-- **RDB (Binary Snapshot `REDIS0011` across all 13 data types)**:
+  - Atomic background rewrite (`BGREWRITEAOF`) via temporary file and atomic rename for compaction, preserving probabilistic structures (`MBbloom--`, `CMSketch-`, `Cuckoo---`, `TopK-`, `TDigest--`), time series (`TSDB-TYPE`), JSON documents (`ReJSON-RL` compacted to `JSON.SET`), Vector Similarity Sets (`vectorset` compacted to `VADD` / `RESTORE`), and `Streams` without state loss.
+  - Automatic replay on server restart (including `JSON.*`, `VADD`/`VREM`/`VSETATTR`, and binary `RESTORE` commands).
+- **RDB (Binary Snapshot `REDIS0011` across all 14 data types)**:
   - Length-prefixed compact binary dump with full support for:
     - Core types (`0x00`..`0x04`): Strings, Lists, Sets, Sorted Sets, and Hashes.
     - Streams (`0x0F` / `TYPE_STREAM`): Preserves binary entries and exact `lastId` even after `MAXLEN 0` trimming.
-    - Probabilistic, Analytical & Document Modules (`0x07` / `TYPE_MODULE_2`): Deterministic versioned binary codecs for `MBbloom--` (Bloom Filter), `CMSketch-` (Count-Min Sketch), `Cuckoo---` (Cuckoo Filter), `TopK-` (HeavyKeeper + Min-Heap), `TDigest--` (Streaming Quantile Estimator), `TSDB-TYPE` (RedisTimeSeries with Delta-of-Delta + ZigZag LEB128 varint compression), and `ReJSON-RL` (RedisJSON with length-validated framed UTF-8 payload), with pre-allocation bounds checking.
+    - Probabilistic, Analytical, Document & Vector Modules (`0x07` / `TYPE_MODULE_2`): Deterministic versioned binary codecs for `MBbloom--` (Bloom Filter), `CMSketch-` (Count-Min Sketch), `Cuckoo---` (Cuckoo Filter), `TopK-` (HeavyKeeper + Min-Heap), `TDigest--` (Streaming Quantile Estimator), `TSDB-TYPE` (RedisTimeSeries with Delta-of-Delta + ZigZag LEB128 varint compression), `ReJSON-RL` (RedisJSON with length-validated framed UTF-8 payload), and `vecset-rl` (Vector Similarity Sets with quantized vector payloads and JSON attribute metadata), with pre-allocation bounds checking.
   - Millisecond expirations (`0xFC`) free of orphan opcodes, automatic discard of expired keys on load, and 64-bit CRC64 checksum integrity.
   - Synchronous (`SAVE`) and non-blocking background (`BGSAVE`) operations.
 - **Per-Key Migration & Serialization (`DUMP` / `RESTORE`)**:
@@ -304,7 +305,7 @@ Engineered with **Systems & Backend Core Engineering** standards: full binary sa
 
 ### 24. Memory & Encoding Diagnostics
 - `MEMORY USAGE key`: Estimates memory in bytes consumed by a key and its internal structure.
-- `OBJECT ENCODING key`: Returns the internal memory representation (`embstr`, `raw`, `hashtable`, `skiplist`, `quicklist`, `bloomfilter`, `count-min-sketch`, `cuckoofilter`, `topk`, `tdigest`, `timeseries`, `rejson-rl`).
+- `OBJECT ENCODING key`: Returns the internal memory representation (`embstr`, `raw`, `hashtable`, `skiplist`, `quicklist`, `bloomfilter`, `count-min-sketch`, `cuckoofilter`, `topk`, `tdigest`, `timeseries`, `rejson-rl`, `vectorset`).
 - `DBSIZE`: Returns the total number of keys in the database.
 
 ### 25. Keyspace Event Notifications (`notify-keyspace-events`) & `CONFIG`
@@ -317,6 +318,22 @@ Engineered with **Systems & Backend Core Engineering** standards: full binary sa
 - **Runtime dynamic configuration (`CONFIG`)**:
   - `CONFIG GET pattern [pattern ...]`: Exact and glob pattern matching (`*`, `notify-*`, `maxmemory*`) for `maxmemory`, `maxmemory-policy`, and `notify-keyspace-events`.
   - `CONFIG SET param value [param value ...]`: Atomic multi-parameter live validation without restart (plus `NOTIFY_KEYSPACE_EVENTS` environment variable at startup in `src/index.ts`).
+
+### 26. Vector Similarity Sets (`V*` / `vecset-rl`)
+- In-memory vector similarity engine (`vectorset`) supporting strict dimensionality invariants, deterministic dimensionality reduction (`REDUCE`), and per-element JSON attribute metadata.
+- **Similarity Metrics & Quantization Codecs**:
+  - Distance/similarity metrics: `COSINE` (default), `L2` (Euclidean score $1 / (1 + d)$), and `DOT` (inner product).
+  - Vector quantization modes: `NOQUANT` (IEEE 754 `Float32Array`), `Q8` (symmetric `Int8Array` scalar quantization with float64 scale), and `BIN` (1-bit packed `Uint8Array` storing $+1/-1$ embeddings).
+- **Safe Compiled `FILTER` Predicate Engine & Versioned `VSET` Persistence**:
+  - AST-compiled filter predicates (zero `eval`/`Function`, prototype-pollution guarded) supporting `.field` / nested paths, `==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `not in`, `and`/`&&`, `or`/`||`, `not`/`!`, and parentheses.
+  - Deterministic framed binary codec (`VSET`) integrated into RDB v11 `TYPE_MODULE_2` (`vecset-rl`), `DUMP`/`RESTORE`, AOF replay (`VADD`, `VREM`, `VSETATTR`), `BGREWRITEAOF` compaction, and `OOM` rollback.
+- Supported commands:
+  - `VADD key [REDUCE dim] (FP32 | VALUES num) vector element [CAS] [NOQUANT | Q8 | BIN] [EF ef] [SETATTR json] [M m] [METRIC COSINE|L2|DOT]`: Inserts or updates a vector element.
+  - `VSIM key (ELE element | FP32 blob | VALUES num vector) [WITHSCORES] [WITHATTRIBS] [COUNT num] [EPSILON delta] [EF ef] [FILTER expr] [FILTER-EF ef] [TRUTH] [NOTHREAD]`: Top-$k$ similarity search with optional scoring, JSON attributes, and structured filtering.
+  - `VCARD key` / `VDIM key` / `VREM key element`: Cardinality, dimensionality inspection, and element deletion (auto-purging the key when emptied).
+  - `VEMB key element [RAW]`: Reconstructs stored embeddings or returns raw quantized bytes, L2 norm, and quantization scale.
+  - `VGETATTR key element` / `VSETATTR key element json`: Retrieves, sets, or clears (`""`) per-element JSON metadata.
+  - `VINFO key`: Returns `quant-type`, `vector-dim`, `size`, `metric`, `reduce-dim`, `attributes-count`, and `memory-usage`.
 
 ---
 
@@ -460,6 +477,18 @@ redis-cli -p 6379 CONFIG GET notify-keyspace-events
 # Output: 1) "notify-keyspace-events"  2) "KEA"
 redis-cli -p 6379 PSUBSCRIBE '__keyspace@0__:*' '__keyevent@0__:*'
 
+# Vector Similarity Sets (vecset-rl)
+redis-cli -p 6379 VADD catalog VALUES 3 1.0 0.0 0.0 "book:1" NOQUANT METRIC COSINE SETATTR '{"category":"books","price":18}'
+# Output: (integer) 1
+redis-cli -p 6379 VADD catalog VALUES 3 0.9 0.4 0.0 "book:2" SETATTR '{"category":"books","price":42}'
+# Output: (integer) 1
+redis-cli -p 6379 VSIM catalog VALUES 3 1.0 0.0 0.0 WITHSCORES WITHATTRIBS FILTER '.category == "books" and .price < 25'
+# Output: 1) "book:1"  2) "1"  3) "{\"category\":\"books\",\"price\":18}"
+redis-cli -p 6379 VEMB catalog "book:1"
+# Output: 1) "1"  2) "0"  3) "0"
+redis-cli -p 6379 VINFO catalog
+# Output: 1) "quant-type" 2) "noquant" 3) "vector-dim" 4) (integer) 3 ...
+
 # Per-Key Binary Serialization (DUMP / RESTORE) and RDB Snapshot
 redis-cli -p 6379 DUMP trending_endpoints
 redis-cli -p 6379 RESTORE trending_endpoints_backup 60000 "<binary-payload>" REPLACE
@@ -472,7 +501,7 @@ redis-cli -p 6379 INFO
 
 ## 🧪 Unit & Integration Tests
 
-The project includes 29 test files (45 suites) with **227 automated tests** covering every subsystem:
+The project includes 30 test files (49 suites) with **238 automated tests** covering every subsystem:
 
 ```bash
 npm test
@@ -506,8 +535,9 @@ npm test
 25. `tests/timeseries.test.ts`: RedisTimeSeries (`TSDB-TYPE`): retention window, 6 duplicate policies, 8 bucket aggregations and `ALIGN` modes, label filters and secondary index, Delta-of-Delta varint binary serialization, `StorageEngine` lifecycle, RDB/DUMP/RESTORE/AOF persistence, and full `TS.*` suite over live TCP.
 26. `tests/json.test.ts`: RedisJSON (`ReJSON-RL`): normalized JSONPath resolution (`$`, dot/bracket notation, negative indices, slices, unions, recursive descent `$..`), operations on numbers/booleans/strings/arrays/objects, `RJSN` binary codec, `StorageEngine` lifecycle with `OOMError` rollback, RDB/DUMP/RESTORE/AOF persistence, and full `JSON.*` suite over live TCP with OCC transactions.
 27. `tests/keyspace.test.ts`: Keyspace Event Notifications (`notify-keyspace-events`): flag parser/normalizer (`K`, `E`, `g`, `$`, `l`, `s`, `h`, `z`, `x`, `e`, `m`, `A`), category filtering in `KeyspaceNotifier`, `StorageEngine` emission (strings, collections, Streams, JSON, passive/active TTL `expired`, `evicted`), AOF replay exclusion, and end-to-end TCP tests with `CONFIG GET`/`CONFIG SET` and `PSUBSCRIBE`.
+28. `tests/vectorset.test.ts`: Vector Similarity Sets (`vectorset` / `vecset-rl`): Cosine/L2/Dot metrics, `NOQUANT`/`Q8`/`BIN` quantization, `REDUCE` projection, dimensionality invariants, JSON attributes and compiled `FILTER` predicates, `VSET` binary codec, `StorageEngine` lifecycle with `OOMError` rollback and keyspace events, RDB/`DUMP`/`RESTORE`/AOF persistence, and full `V*` suite over live TCP.
 
-**Test execution result**: `227 pass, 0 fail (100% passing)`.
+**Test execution result**: `238 pass, 0 fail (100% passing)`.
 
 ---
 
@@ -577,13 +607,14 @@ resp-kv-store/
 │   │   ├── tdigest.ts           # T-Digest Streaming Quantile Estimator (k1 arcsin scale)
 │   │   ├── timeseries.ts        # RedisTimeSeries (retention, aggregations, labels & Delta-of-Delta)
 │   │   ├── topk.ts              # HeavyKeeper Top-K with exponential decay and bounded Min-Heap
-│   │   └── types.ts
+│   │   ├── types.ts
+│   │   └── vectorset.ts         # Vector Similarity Sets (metrics, quantization, FILTER & VSET codec)
 │   ├── telemetry/               # Latency telemetry and Slowlog monitoring
 │   │   └── slowlog.ts
 │   └── transactions/            # MULTI/EXEC transaction engine and optimistic WATCH locking
 │       ├── manager.ts
 │       └── types.ts
-├── tests/                       # 29 unit and integration test files (227 tests)
+├── tests/                       # 30 unit and integration test files (238 tests)
 ├── package.json
 └── tsconfig.json
 ```
