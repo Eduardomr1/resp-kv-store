@@ -179,6 +179,8 @@ Engineered with **Systems & Backend Core Engineering** standards: full binary sa
   - `BITCOUNT key [start end]`: Popcount algorithm over full or negative byte ranges.
   - `BITPOS key bit [start [end]]`: Efficient search for the first bit set to 0 or 1.
   - `BITOP AND|OR|XOR|NOT destkey srckey [srckey ...]`: Bitwise boolean operations across multiple buffers with automatic zero-padding.
+  - `BITFIELD key [GET encoding offset] [SET encoding offset value] [INCRBY encoding offset increment] [OVERFLOW WRAP|SAT|FAIL]`: Arbitrary bit-width integer operations (`i1`–`i64`, `u1`–`u63`, `#index` multiplier offsets, `WRAP`/`SAT`/`FAIL` overflow semantics, TTL preservation, and mutation-gated replication/`WATCH`).
+  - `BITFIELD_RO key [GET encoding offset ...]`: Read-only variant of `BITFIELD` restricted strictly to `GET` subcommands.
 
 ### 15. HyperLogLog: Probabilistic Cardinality Estimation
 - Probabilistic data structure for estimating massive cardinalities in constant space (12 KB per key, 16,384 8-bit registers).
@@ -391,6 +393,8 @@ redis-cli -p 6379 SETBIT user:active:flags 10 1
 # Output: (integer) 0
 redis-cli -p 6379 GETBIT user:active:flags 10
 # Output: (integer) 1
+redis-cli -p 6379 BITFIELD user:counters SET u8 #0 200 OVERFLOW SAT INCRBY u8 #0 100 GET u8 #0
+# Output: 1) (integer) 0  2) (integer) 255  3) (integer) 255
 redis-cli -p 6379 BITCOUNT user:active:flags
 # Output: (integer) 1
 
@@ -536,8 +540,9 @@ npm test
 26. `tests/json.test.ts`: RedisJSON (`ReJSON-RL`): normalized JSONPath resolution (`$`, dot/bracket notation, negative indices, slices, unions, recursive descent `$..`), operations on numbers/booleans/strings/arrays/objects, `RJSN` binary codec, `StorageEngine` lifecycle with `OOMError` rollback, RDB/DUMP/RESTORE/AOF persistence, and full `JSON.*` suite over live TCP with OCC transactions.
 27. `tests/keyspace.test.ts`: Keyspace Event Notifications (`notify-keyspace-events`): flag parser/normalizer (`K`, `E`, `g`, `$`, `l`, `s`, `h`, `z`, `x`, `e`, `m`, `A`), category filtering in `KeyspaceNotifier`, `StorageEngine` emission (strings, collections, Streams, JSON, passive/active TTL `expired`, `evicted`), AOF replay exclusion, and end-to-end TCP tests with `CONFIG GET`/`CONFIG SET` and `PSUBSCRIBE`.
 28. `tests/vectorset.test.ts`: Vector Similarity Sets (`vectorset` / `vecset-rl`): Cosine/L2/Dot metrics, `NOQUANT`/`Q8`/`BIN` quantization, `REDUCE` projection, dimensionality invariants, JSON attributes and compiled `FILTER` predicates, `VSET` binary codec, `StorageEngine` lifecycle with `OOMError` rollback and keyspace events, RDB/`DUMP`/`RESTORE`/AOF persistence, and full `V*` suite over live TCP.
+29. `tests/bitfield.test.ts`: `BITFIELD` and `BITFIELD_RO` bit-level integer fields (`i1`–`i64`, `u1`–`u63`, `#index` offsets, `WRAP`/`SAT`/`FAIL` overflow modes), TTL preservation, `OOMError` rollback, AOF/RDB/`DUMP`/`RESTORE` persistence, OCC `WATCH`, and live TCP integration.
 
-**Test execution result**: `238 pass, 0 fail (100% passing)`.
+**Test execution result**: `245 pass, 0 fail (100% passing)`.
 
 ---
 
@@ -592,7 +597,7 @@ resp-kv-store/
 │   │   └── types.ts
 │   ├── storage/                 # In-memory engine, SkipList, AOF and RDB persistence
 │   │   ├── aof.ts
-│   │   ├── bitmap.ts            # Bitwise operations, popcount, and boolean ops
+│   │   ├── bitmap.ts            # Bitwise operations, popcount, bitfields, and boolean ops
 │   │   ├── bloom.ts             # Probabilistic Bloom Filter (Kirsch-Mitzenmacher)
 │   │   ├── cms.ts               # Sublinear probabilistic Count-Min Sketch
 │   │   ├── cuckoo.ts            # Probabilistic Cuckoo Filter with dynamic deletion & kickouts
