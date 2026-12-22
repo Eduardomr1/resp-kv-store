@@ -1096,3 +1096,133 @@ export class AclManager {
     throw new Error(`ERR Error in ACL SETUSER modifier '${rawRule}': unrecognized ACL rule`);
   }
 }
+
+/**
+ * Per-socket client connection tracking state for `CLIENT ID|SETNAME|GETNAME|LIST`.
+ */
+export interface ClientSession {
+  id: number;
+  name: string | null;
+  user: string;
+  authenticated: boolean;
+  addr: string;
+  createdAtMs: number;
+  lastActiveAtMs: number;
+  cmd: string;
+}
+
+/**
+ * Dynamic per-client metadata merged into `CLIENT LIST` output lines.
+ */
+export interface ClientListMeta {
+  flags?: string;
+  sub?: number;
+  psub?: number;
+  multi?: number;
+  nowMs?: number;
+}
+
+const INVALID_CLIENT_NAME_REGEX = /[\s\x00-\x20\x7f]/;
+
+/**
+ * Validates a Redis `CLIENT SETNAME` name. Empty string clears the name (`null`).
+ */
+export function validateClientName(name: string): string | null {
+  if (name.length === 0) return null;
+  if (INVALID_CLIENT_NAME_REGEX.test(name)) {
+    throw new Error('ERR Client names cannot contain spaces, newlines or special characters.');
+  }
+  return name;
+}
+
+/**
+ * Formats a `ClientSession` into a standard Redis `CLIENT LIST` line.
+ */
+export function formatClientListLine(session: ClientSession, meta: ClientListMeta = {}): string {
+  const nowMs = meta.nowMs ?? Date.now();
+  const age = Math.max(0, Math.floor((nowMs - session.createdAtMs) / 1000));
+  const idle = Math.max(0, Math.floor((nowMs - session.lastActiveAtMs) / 1000));
+  const flags = meta.flags ?? 'N';
+  const sub = meta.sub ?? 0;
+  const psub = meta.psub ?? 0;
+  const multi = meta.multi ?? -1;
+  const cmd = session.cmd.length > 0 ? session.cmd : 'NULL';
+  const user = session.authenticated ? session.user : '';
+  const addr = session.addr.length > 0 ? session.addr : 'local';
+
+  return `id=${session.id} addr=${addr} name=${session.name ?? ''} age=${age} idle=${idle} flags=${flags} db=0 sub=${sub} psub=${psub} multi=${multi} cmd=${cmd} user=${user}`;
+}
+
+/**
+ * Tracks active client connections with monotonically increasing connection IDs.
+ */
+export class ClientRegistry<TSocket = unknown> {
+  private nextId: number = 1;
+  private readonly sessions: Map<TSocket, ClientSession> = new Map();
+
+  public register(
+    socket: TSocket,
+    addr: string,
+    user: string = 'default',
+    authenticated: boolean = true,
+    nowMs: number = Date.now()
+  ): ClientSession {
+    const existing = this.sessions.get(socket);
+    if (existing) return existing;
+
+    const session: ClientSession = {
+      id: this.nextId++,
+      name: null,
+      user,
+      authenticated,
+      addr,
+      createdAtMs: nowMs,
+      lastActiveAtMs: nowMs,
+      cmd: '',
+    };
+    this.sessions.set(socket, session);
+    return session;
+  }
+
+  public get(socket: TSocket): ClientSession | undefined {
+    return this.sessions.get(socket);
+  }
+
+  public unregister(socket: TSocket): boolean {
+    return this.sessions.delete(socket);
+  }
+
+  public touch(socket: TSocket, cmd: string, nowMs: number = Date.now()): void {
+    const session = this.sessions.get(socket);
+    if (!session) return;
+    session.lastActiveAtMs = nowMs;
+    session.cmd = cmd.toLowerCase();
+  }
+
+  public setName(socket: TSocket, rawName: string): string | null {
+    const session = this.sessions.get(socket);
+    if (!session) {
+      throw new Error('ERR Client session not registered');
+    }
+    const normalized = validateClientName(rawName);
+    session.name = normalized;
+    return normalized;
+  }
+
+  public count(): number {
+    return this.sessions.size;
+  }
+
+  public list(): ClientSession[] {
+    return Array.from(this.sessions.values());
+  }
+
+  public entries(): IterableIterator<[TSocket, ClientSession]> {
+    return this.sessions.entries();
+  }
+
+  public formatList(rows: Array<{ session: ClientSession; meta?: ClientListMeta }>): string {
+    if (rows.length === 0) return '';
+    return rows.map((r) => formatClientListLine(r.session, r.meta)).join('\n') + '\n';
+  }
+}

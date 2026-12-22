@@ -37,6 +37,7 @@ import { KeyspaceNotifier, parseKeyspaceFlags } from './pubsub/keyspace.ts';
 import { TransactionManager, TransactionSession } from './transactions/manager.ts';
 import { BlockingManager } from './blocking/manager.ts';
 import { SlowlogManager } from './telemetry/slowlog.ts';
+import { AclManager, ClientRegistry, type ClientSession } from './security/acl.ts';
 
 export interface ServerOptions {
   port?: number;
@@ -49,6 +50,7 @@ export interface ServerOptions {
   transactions?: TransactionManager;
   blocking?: BlockingManager;
   slowlog?: SlowlogManager;
+  acl?: AclManager;
   rdbFilePath?: string;
 }
 
@@ -61,6 +63,8 @@ export class TCPServer {
   private transactions: TransactionManager;
   private blocking: BlockingManager;
   private slowlog: SlowlogManager;
+  private acl: AclManager;
+  private clientRegistry: ClientRegistry<net.Socket>;
   private streamListeners: Map<string, Set<() => void>> = new Map();
   private socketSessions: Map<net.Socket, TransactionSession> = new Map();
   private port: number;
@@ -91,6 +95,8 @@ export class TCPServer {
     this.transactions = options.transactions ?? new TransactionManager();
     this.blocking = options.blocking ?? new BlockingManager({ storage: this.engine });
     this.slowlog = options.slowlog ?? new SlowlogManager();
+    this.acl = options.acl ?? new AclManager();
+    this.clientRegistry = new ClientRegistry<net.Socket>();
     this.replication =
       options.replication ??
       new ReplicationManager({
@@ -132,6 +138,14 @@ export class TCPServer {
     return this.slowlog;
   }
 
+  public getAcl(): AclManager {
+    return this.acl;
+  }
+
+  public getClients(): ClientSession[] {
+    return this.clientRegistry.list();
+  }
+
   public start(): Promise<void> {
     return new Promise((resolve, reject) => {
       this.server.listen(this.port, this.host, () => {
@@ -162,6 +176,8 @@ export class TCPServer {
     const parser = new RESPParser();
     const session = this.transactions.createSession();
     this.socketSessions.set(socket, session);
+    const clientAddr = socket.remoteAddress ? `${socket.remoteAddress}:${socket.remotePort ?? 0}` : '127.0.0.1:0';
+    this.clientRegistry.register(socket, clientAddr, 'default', this.acl.isDefaultAutoAuth());
 
     socket.on('data', (chunk) => {
       try {
@@ -176,10 +192,12 @@ export class TCPServer {
           if (cmd.type === 'array' && cmd.value.length > 0) {
             const firstCmd = (cmd.value[0] as any).value?.toString('utf8').toUpperCase();
             if (firstCmd !== 'SLOWLOG') {
+              const cs = this.clientRegistry.get(socket);
               this.slowlog.record(
                 durationUs,
                 cmd.value.map((v: any) => v.value),
-                socket.remoteAddress ? `${socket.remoteAddress}:${socket.remotePort}` : ''
+                socket.remoteAddress ? `${socket.remoteAddress}:${socket.remotePort}` : '',
+                cs?.name ?? ''
               );
             }
           }
@@ -208,6 +226,7 @@ export class TCPServer {
       this.blocking.removeClient(socket);
       this.transactions.unwatch(session);
       this.socketSessions.delete(socket);
+      this.clientRegistry.unregister(socket);
     });
 
     socket.on('error', (err) => {
@@ -319,6 +338,22 @@ export class TCPServer {
     }
 
     return ops;
+  }
+
+  private getOrCreateClientSession(socket: net.Socket): ClientSession {
+    let cs = this.clientRegistry.get(socket);
+    if (!cs) {
+      const addr = socket.remoteAddress ? `${socket.remoteAddress}:${socket.remotePort ?? 0}` : 'local';
+      cs = this.clientRegistry.register(socket, addr, 'default', this.acl.isDefaultAutoAuth());
+    }
+    return cs;
+  }
+
+  private static argToString(arg: RESPValue): string {
+    if (arg.type === 'bulk_string') return arg.value.toString('utf8');
+    if (arg.type === 'simple_string') return arg.value;
+    if (arg.type === 'integer') return arg.value.toString();
+    return '';
   }
 
   private static parseStrictInt(raw: string): number | null {
@@ -570,6 +605,8 @@ export class TCPServer {
 
     const commandName = first.value.toString('utf8').toUpperCase();
     const session = this.socketSessions.get(socket) ?? this.transactions.createSession();
+    this.getOrCreateClientSession(socket);
+    this.clientRegistry.touch(socket, commandName);
 
     if (commandName === 'REPLCONF' || commandName === 'PSYNC') {
       return this.replication.handleCommand(value, socket);
@@ -4878,6 +4915,104 @@ export class TCPServer {
 
         case 'COMMAND': {
           return RESPSerializer.encodeArray([]);
+        }
+
+        case 'CLIENT': {
+          this.lastCommandMutated = false;
+          if (args.length < 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'client' command");
+          }
+          const sub = TCPServer.argToString(args[1]).toUpperCase();
+          const clientSession = this.getOrCreateClientSession(socket);
+
+          if (sub === 'ID') {
+            if (args.length !== 2) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'client|id' command");
+            }
+            return RESPSerializer.encodeInteger(clientSession.id);
+          }
+
+          if (sub === 'GETNAME') {
+            if (args.length !== 2) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'client|getname' command");
+            }
+            return clientSession.name === null
+              ? RESP_CONSTANTS.NULL_BULK
+              : RESPSerializer.encodeBulkString(clientSession.name);
+          }
+
+          if (sub === 'SETNAME') {
+            if (args.length !== 3 || args[2].type !== 'bulk_string') {
+              return RESPSerializer.encodeError("wrong number of arguments for 'client|setname' command");
+            }
+            const rawName = args[2].value.toString('utf8');
+            try {
+              this.clientRegistry.setName(socket, rawName);
+              return RESP_CONSTANTS.OK;
+            } catch (err: any) {
+              return RESPSerializer.encodeError(err.message);
+            }
+          }
+
+          if (sub === 'LIST') {
+            let filterType: 'normal' | 'pubsub' | null = null;
+            let filterIds: Set<number> | null = null;
+
+            for (let i = 2; i < args.length; i++) {
+              const opt = TCPServer.argToString(args[i]).toUpperCase();
+              if (opt === 'TYPE') {
+                if (i + 1 >= args.length) {
+                  return RESPSerializer.encodeError('ERR syntax error');
+                }
+                const kind = TCPServer.argToString(args[++i]).toLowerCase();
+                if (kind !== 'normal' && kind !== 'pubsub') {
+                  return RESPSerializer.encodeError(`ERR Unknown client type '${kind}'`);
+                }
+                filterType = kind;
+              } else if (opt === 'ID') {
+                if (i + 1 >= args.length) {
+                  return RESPSerializer.encodeError('ERR syntax error');
+                }
+                filterIds = new Set<number>();
+                while (i + 1 < args.length) {
+                  const idVal = TCPServer.parseStrictInt(TCPServer.argToString(args[++i]));
+                  if (idVal === null || idVal < 0) {
+                    return RESPSerializer.encodeError('ERR value is not an integer or out of range');
+                  }
+                  filterIds.add(idVal);
+                }
+              } else {
+                return RESPSerializer.encodeError('ERR syntax error');
+              }
+            }
+
+            const nowMs = Date.now();
+            const rows: Array<{ session: ClientSession; meta: { flags: string; sub: number; psub: number; multi: number; nowMs: number } }> = [];
+            for (const [sock, cs] of this.clientRegistry.entries()) {
+              if (filterIds && !filterIds.has(cs.id)) continue;
+              const isPubSub = this.pubsub.isPubSubMode(sock);
+              if (filterType === 'normal' && isPubSub) continue;
+              if (filterType === 'pubsub' && !isPubSub) continue;
+
+              const tx = this.socketSessions.get(sock);
+              const subCount = this.pubsub.getChannelCount(sock);
+              const psubCount = this.pubsub.getPatternCount(sock);
+              const flagParts: string[] = [];
+              if (isPubSub) flagParts.push('P');
+              if (tx?.isMulti) flagParts.push('x');
+              const flags = flagParts.length > 0 ? flagParts.join('') : 'N';
+              const multi = tx?.isMulti ? tx.queue.length : -1;
+
+              rows.push({
+                session: cs,
+                meta: { flags, sub: subCount, psub: psubCount, multi, nowMs },
+              });
+            }
+
+            return RESPSerializer.encodeBulkString(this.clientRegistry.formatList(rows));
+          }
+
+          return RESPSerializer.encodeError(`ERR Unknown subcommand or wrong number of arguments for '${sub}'`);
         }
 
         case 'QUIT': {
