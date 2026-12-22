@@ -1,14 +1,20 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import net from 'node:net';
 import {
   AclManager,
   ClientRegistry,
+  TCPServer,
   hashAclPassword,
   verifyAclPassword,
   extractCommandResources,
   validateClientName,
   formatClientListLine,
-} from '../src/security/acl.ts';
+} from '../src/index.ts';
+import { RESPParser } from '../src/resp/parser.ts';
+import { RESPSerializer } from '../src/resp/serializer.ts';
+import { SlowlogManager } from '../src/telemetry/slowlog.ts';
+import type { RESPValue } from '../src/resp/types.ts';
 
 describe('ACL Rule Parsing, Categories, Glob Matchers & Precedence Unit Suite', () => {
   it('initializes default user enabled with nopass ~* &* +@all and auto-auth active', () => {
@@ -393,5 +399,345 @@ describe('ACL Rule Parsing, Categories, Glob Matchers & Precedence Unit Suite', 
     assert.equal(s1.name, null);
     assert.equal(registry.unregister(sock2), true);
     assert.equal(registry.count(), 1);
+  });
+});
+
+interface TestRespClient {
+  socket: net.Socket;
+  send: (args: (string | Buffer)[]) => Promise<RESPValue>;
+  nextFrame: () => Promise<RESPValue>;
+  close: () => void;
+}
+
+async function connectRespClient(port: number): Promise<TestRespClient> {
+  const socket = net.createConnection({ port, host: '127.0.0.1' });
+  await new Promise<void>((resolve, reject) => {
+    socket.once('connect', resolve);
+    socket.once('error', reject);
+  });
+
+  const parser = new RESPParser();
+  const frames: RESPValue[] = [];
+  const waiters: Array<(val: RESPValue) => void> = [];
+
+  socket.on('data', (chunk) => {
+    parser.feed(chunk);
+    for (const frame of parser.parse()) {
+      const waiter = waiters.shift();
+      if (waiter) {
+        waiter(frame);
+      } else {
+        frames.push(frame);
+      }
+    }
+  });
+
+  const nextFrame = (): Promise<RESPValue> => {
+    if (frames.length > 0) {
+      return Promise.resolve(frames.shift()!);
+    }
+    return new Promise<RESPValue>((resolve) => {
+      waiters.push(resolve);
+    });
+  };
+
+  const send = (args: (string | Buffer)[]): Promise<RESPValue> => {
+    const p = nextFrame();
+    socket.write(RESPSerializer.encodeArray(args));
+    return p;
+  };
+
+  return {
+    socket,
+    send,
+    nextFrame,
+    close: () => socket.destroy(),
+  };
+}
+
+function respToString(val: RESPValue): string {
+  if (val.type === 'bulk_string') return val.value.toString('utf8');
+  if (val.type === 'simple_string' || val.type === 'error') return val.value;
+  if (val.type === 'integer') return val.value.toString();
+  return '';
+}
+
+describe('Server TCP ACL, AUTH & CLIENT Tracking Integration Suite', () => {
+  it('enforces AUTH, -WRONGPASS, ACL management, key/command -NOPERM, and session revocation over TCP', async () => {
+    const port = 16510;
+    const server = new TCPServer({ port, host: '127.0.0.1' });
+    await server.start();
+
+    const admin = await connectRespClient(port);
+    const worker = await connectRespClient(port);
+    const ephemeral = await connectRespClient(port);
+
+    try {
+      // 1. Default auto-auth compatibility & ACL inspection
+      assert.equal(respToString(await admin.send(['ACL', 'WHOAMI'])), 'default');
+      const usersRes = await admin.send(['ACL', 'USERS']);
+      assert.equal(usersRes.type, 'array');
+      assert.deepEqual(usersRes.value.map(respToString), ['default']);
+
+      const catRes = await admin.send(['ACL', 'CAT']);
+      assert.equal(catRes.type, 'array');
+      const catNames = catRes.value.map(respToString);
+      assert.equal(catNames.includes('read'), true);
+      assert.equal(catNames.includes('vectorset'), true);
+      assert.equal(catNames.includes('scripting'), true);
+
+      const readCatRes = await admin.send(['ACL', 'CAT', 'read']);
+      assert.equal(readCatRes.type, 'array');
+      assert.equal(readCatRes.value.map(respToString).includes('get'), true);
+
+      // 2. Create restricted user alice + temporary user tempuser
+      assert.equal(
+        respToString(
+          await admin.send([
+            'ACL',
+            'SETUSER',
+            'alice',
+            'on',
+            '>pass123',
+            '~app:*',
+            '&chan:app:*',
+            '-@all',
+            '+@read',
+            '+@write',
+            '+@pubsub',
+            '+ping',
+            '-flushall',
+            '+acl|whoami',
+          ])
+        ),
+        'OK'
+      );
+      assert.equal(
+        respToString(await admin.send(['ACL', 'SETUSER', 'tempuser', 'on', '>temppass', '+ping'])),
+        'OK'
+      );
+
+      // Inspect ACL GETUSER & ACL LIST (no plaintext password leakage)
+      const getUserRes = await admin.send(['ACL', 'GETUSER', 'alice']);
+      assert.equal(getUserRes.type, 'array');
+      const fields = getUserRes.value;
+      assert.equal(respToString(fields[0]), 'flags');
+      assert.equal(fields[1].type, 'array');
+      assert.deepEqual(fields[1].value.map(respToString), ['on']);
+      assert.equal(respToString(fields[2]), 'passwords');
+      assert.equal(fields[3].type, 'array');
+      assert.deepEqual(fields[3].value.map(respToString), [hashAclPassword('pass123')]);
+
+      const listRes = await admin.send(['ACL', 'LIST']);
+      assert.equal(listRes.type, 'array');
+      const listLines = listRes.value.map(respToString);
+      assert.equal(listLines.some((l) => l.includes('pass123')), false);
+      assert.equal(listLines.some((l) => l.startsWith('user alice on #')), true);
+
+      // 3. AUTH failure leaves session unchanged; valid AUTH switches session user
+      const badAuth = await worker.send(['AUTH', 'alice', 'wrong']);
+      assert.equal(badAuth.type, 'error');
+      assert.match(badAuth.value, /^WRONGPASS/);
+      assert.equal(respToString(await worker.send(['ACL', 'WHOAMI'])), 'default');
+
+      const missingAuth = await worker.send(['AUTH', 'ghost', 'pw']);
+      assert.equal(missingAuth.type, 'error');
+      assert.match(missingAuth.value, /^WRONGPASS/);
+
+      assert.equal(respToString(await worker.send(['AUTH', 'alice', 'pass123'])), 'OK');
+      assert.equal(respToString(await worker.send(['ACL', 'WHOAMI'])), 'alice');
+
+      // 4. Allowed operations vs -NOPERM command & key isolation
+      assert.equal(respToString(await worker.send(['PING'])), 'PONG');
+      assert.equal(respToString(await worker.send(['SET', 'app:item', 'v1'])), 'OK');
+      assert.equal(respToString(await worker.send(['GET', 'app:item'])), 'v1');
+
+      const deniedCmd = await worker.send(['FLUSHALL']);
+      assert.equal(deniedCmd.type, 'error');
+      assert.match(deniedCmd.value, /^NOPERM User alice has no permissions to run the 'flushall' command$/);
+
+      const deniedAdmin = await worker.send(['ACL', 'SETUSER', 'bob', 'on']);
+      assert.equal(deniedAdmin.type, 'error');
+      assert.match(deniedAdmin.value, /^NOPERM .*'acl\|setuser'/);
+
+      const deniedKeyWrite = await worker.send(['SET', 'other:item', 'v2']);
+      assert.equal(deniedKeyWrite.type, 'error');
+      assert.match(deniedKeyWrite.value, /^NOPERM .*key 'other:item'/);
+
+      const deniedMultiKey = await worker.send(['MGET', 'app:item', 'other:item']);
+      assert.equal(deniedMultiKey.type, 'error');
+      assert.match(deniedMultiKey.value, /^NOPERM .*key 'other:item'/);
+
+      // 5. DELUSER protection & active session revocation
+      const delDefaultErr = await admin.send(['ACL', 'DELUSER', 'default']);
+      assert.equal(delDefaultErr.type, 'error');
+      assert.match(delDefaultErr.value, /cannot be removed/);
+
+      assert.equal(respToString(await admin.send(['ACL', 'SETUSER', 'admin2', 'on', '>a2pass', '+@all', '~*', '&*'])), 'OK');
+      assert.equal(respToString(await worker.send(['AUTH', 'admin2', 'a2pass'])), 'OK');
+      const delSelfErr = await worker.send(['ACL', 'DELUSER', 'admin2']);
+      assert.equal(delSelfErr.type, 'error');
+      assert.match(delSelfErr.value, /authenticated with/);
+      assert.equal((await admin.send(['ACL', 'DELUSER', 'admin2'])).value, 1);
+
+      assert.equal(respToString(await ephemeral.send(['AUTH', 'tempuser', 'temppass'])), 'OK');
+      assert.equal(respToString(await ephemeral.send(['PING'])), 'PONG');
+
+      const delCount = await admin.send(['ACL', 'DELUSER', 'tempuser', 'nobody']);
+      assert.equal(delCount.type, 'integer');
+      assert.equal(delCount.value, 1);
+
+      const revokedPing = await ephemeral.send(['PING']);
+      assert.equal(revokedPing.type, 'error');
+      assert.match(revokedPing.value, /^NOPERM User 'tempuser' is disabled or does not exist$/);
+    } finally {
+      admin.close();
+      worker.close();
+      ephemeral.close();
+      await server.stop();
+    }
+  });
+
+  it('enforces %R~/%W~ isolation, Pub/Sub channel isolation, MULTI/EXEC ACL, CLIENT tracking & SLOWLOG redaction', async () => {
+    const port = 16511;
+    const slowlog = new SlowlogManager({ logSlowerThanUs: 0, maxLen: 64 });
+    const server = new TCPServer({ port, host: '127.0.0.1', slowlog });
+    await server.start();
+
+    const admin = await connectRespClient(port);
+    const writer = await connectRespClient(port);
+    const subClient = await connectRespClient(port);
+
+    try {
+      // Configure %W~ writer and &room:public:* Pub/Sub subscriber
+      assert.equal(
+        respToString(
+          await admin.send(['ACL', 'SETUSER', 'writer', 'on', '>wsecret', '%W~inbox:*', '-@all', '+set', '+del', '+multi', '+exec'])
+        ),
+        'OK'
+      );
+      assert.equal(
+        respToString(
+          await admin.send([
+            'ACL',
+            'SETUSER',
+            'subuser',
+            'on',
+            '>ssecret',
+            '~*',
+            '&room:public:*',
+            '-@all',
+            '+subscribe',
+            '+psubscribe',
+            '+unsubscribe',
+            '+publish',
+            '+ping',
+          ])
+        ),
+        'OK'
+      );
+
+      // 1. %W~ write-only key check & MULTI queue-time ACL rejection
+      assert.equal(respToString(await writer.send(['AUTH', 'writer', 'wsecret'])), 'OK');
+      assert.equal(respToString(await writer.send(['SET', 'inbox:1', 'ok'])), 'OK');
+
+      const setGetDenied = await writer.send(['SET', 'inbox:1', 'ok2', 'GET']);
+      assert.equal(setGetDenied.type, 'error');
+      assert.match(setGetDenied.value, /^NOPERM .*'inbox:1'.*\(readwrite\)/);
+
+      assert.equal(respToString(await writer.send(['MULTI'])), 'OK');
+      const queuedDenied = await writer.send(['GET', 'inbox:1']);
+      assert.equal(queuedDenied.type, 'error');
+      assert.match(queuedDenied.value, /^NOPERM/);
+      const queuedDeniedKey = await writer.send(['SET', 'secret:1', 'nope']);
+      assert.equal(queuedDeniedKey.type, 'error');
+      assert.match(queuedDeniedKey.value, /^NOPERM .*'secret:1'/);
+      assert.equal(respToString(await writer.send(['SET', 'inbox:2', 'txok'])), 'QUEUED');
+      const execRes = await writer.send(['EXEC']);
+      assert.equal(execRes.type, 'array');
+      assert.equal(respToString(execRes.value[0]), 'OK');
+
+      // 2. Pub/Sub channel isolation over live sockets
+      assert.equal(respToString(await subClient.send(['AUTH', 'subuser', 'ssecret'])), 'OK');
+
+      const deniedSub = await subClient.send(['SUBSCRIBE', 'room:private:1']);
+      assert.equal(deniedSub.type, 'error');
+      assert.match(deniedSub.value, /^NOPERM .*channel 'room:private:1'/);
+
+      const deniedPsub = await subClient.send(['PSUBSCRIBE', '*']);
+      assert.equal(deniedPsub.type, 'error');
+      assert.match(deniedPsub.value, /^NOPERM .*channel '\*'/);
+
+      const subAck = await subClient.send(['SUBSCRIBE', 'room:public:chat']);
+      assert.equal(subAck.type, 'array');
+      assert.equal(respToString(subAck.value[0]), 'subscribe');
+      assert.equal(respToString(subAck.value[1]), 'room:public:chat');
+
+      const pubCount = await admin.send(['PUBLISH', 'room:public:chat', 'hello-acl']);
+      assert.equal(pubCount.type, 'integer');
+      assert.equal(pubCount.value, 1);
+
+      const pushMsg = await subClient.nextFrame();
+      assert.equal(pushMsg.type, 'array');
+      assert.equal(respToString(pushMsg.value[0]), 'message');
+      assert.equal(respToString(pushMsg.value[1]), 'room:public:chat');
+      assert.equal(respToString(pushMsg.value[2]), 'hello-acl');
+
+      const unsubAck = await subClient.send(['UNSUBSCRIBE', 'room:public:chat']);
+      assert.equal(unsubAck.type, 'array');
+      assert.equal(respToString(unsubAck.value[0]), 'unsubscribe');
+
+      // 3. CLIENT ID, SETNAME, GETNAME, LIST (including subcommand ACL enforcement)
+      const writerDeniedClientId = await writer.send(['CLIENT', 'ID']);
+      assert.equal(writerDeniedClientId.type, 'error');
+      assert.match(writerDeniedClientId.value, /^NOPERM .*'client\|id'/);
+
+      assert.equal(
+        respToString(await admin.send(['ACL', 'SETUSER', 'writer', '+client|id', '+client|setname', '+client|getname'])),
+        'OK'
+      );
+      const writerDeniedClientList = await writer.send(['CLIENT', 'LIST']);
+      assert.equal(writerDeniedClientList.type, 'error');
+      assert.match(writerDeniedClientList.value, /^NOPERM .*'client\|list'/);
+
+      const idAdmin = await admin.send(['CLIENT', 'ID']);
+      const idWriter = await writer.send(['CLIENT', 'ID']);
+      assert.equal(idAdmin.type, 'integer');
+      assert.equal(idWriter.type, 'integer');
+      assert.ok((idWriter.value as number) > (idAdmin.value as number));
+
+      assert.equal((await writer.send(['CLIENT', 'GETNAME'])).type, 'null');
+      const badName = await admin.send(['CLIENT', 'SETNAME', 'invalid name']);
+      assert.equal(badName.type, 'error');
+
+      assert.equal(respToString(await admin.send(['CLIENT', 'SETNAME', 'control-plane'])), 'OK');
+      assert.equal(respToString(await admin.send(['CLIENT', 'GETNAME'])), 'control-plane');
+      assert.equal(respToString(await writer.send(['CLIENT', 'SETNAME', 'ingest-worker'])), 'OK');
+
+      const listStr = respToString(await admin.send(['CLIENT', 'LIST']));
+      const lines = listStr.trim().split('\n');
+      assert.equal(lines.length, 3);
+      assert.equal(lines.some((l) => l.includes('name=control-plane') && l.includes('user=default') && l.includes('cmd=client')), true);
+      assert.equal(lines.some((l) => l.includes('name=ingest-worker') && l.includes('user=writer') && l.includes('age=')), true);
+      assert.equal(lines.some((l) => l.includes('user=subuser')), true);
+
+      const filteredList = respToString(await admin.send(['CLIENT', 'LIST', 'ID', idWriter.value.toString()]));
+      assert.equal(filteredList.trim().split('\n').length, 1);
+      assert.equal(filteredList.includes('name=ingest-worker'), true);
+
+      assert.equal(respToString(await admin.send(['CLIENT', 'SETNAME', ''])), 'OK');
+      assert.equal((await admin.send(['CLIENT', 'GETNAME'])).type, 'null');
+
+      // 4. Verify SLOWLOG redacted secrets from AUTH & ACL SETUSER
+      const slowEntries = slowlog.get();
+      const serializedSlow = slowEntries.map((e) => e.args.map((a) => (Buffer.isBuffer(a) ? a.toString('utf8') : String(a))).join(' '));
+      assert.equal(serializedSlow.some((s) => s.includes('wsecret') || s.includes('ssecret')), false);
+      assert.equal(serializedSlow.some((s) => s.includes('(redacted)')), true);
+    } finally {
+      admin.close();
+      writer.close();
+      subClient.close();
+      await server.stop();
+    }
   });
 });
