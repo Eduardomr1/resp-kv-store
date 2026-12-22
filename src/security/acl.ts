@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { globToRegex } from '../pubsub/hub.ts';
 
 /**
  * Key access mode required by a command for ACL key-pattern enforcement.
@@ -13,6 +14,33 @@ export interface AclKeyRule {
   read: boolean;
   write: boolean;
 }
+
+/**
+ * Key access request evaluated by `AclManager.checkPermission`.
+ */
+export interface AclKeyAccess {
+  key: string;
+  mode: AclKeyAccessMode;
+}
+
+/**
+ * Pub/Sub channel access request evaluated by `AclManager.checkPermission`.
+ */
+export interface AclChannelAccess {
+  channel: string;
+  isPattern?: boolean;
+}
+
+/**
+ * Outcome returned by `AclManager.checkPermission` with exact `-NOPERM` diagnostics.
+ */
+export type AclCheckResult =
+  | { allowed: true }
+  | {
+      allowed: false;
+      reason: 'disabled' | 'command' | 'key' | 'channel';
+      error: string;
+    };
 
 /**
  * Structured representation returned by `ACL GETUSER <username>`.
@@ -59,6 +87,25 @@ export interface AclUserRecord {
 
 const SHA256_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
 const INVALID_USERNAME_REGEX = /[\s\0]/;
+const KEY_RULE_PREFIX_REGEX = /^%(RW|R|W)~(.*)$/i;
+const GLOB_META_REGEX = /[*?[\]\\]/;
+const compiledGlobCache = new Map<string, RegExp>();
+
+/**
+ * Evaluates a Redis ACL glob pattern (`*`, `?`, `[abc]`, escapes) against a target string.
+ */
+export function matchAclGlob(pattern: string, target: string): boolean {
+  if (pattern === '*') return true;
+  let regex = compiledGlobCache.get(pattern);
+  if (!regex) {
+    regex = globToRegex(pattern);
+    if (compiledGlobCache.size > 4096) {
+      compiledGlobCache.clear();
+    }
+    compiledGlobCache.set(pattern, regex);
+  }
+  return regex.test(target);
+}
 
 /**
  * Computes the lowercase SHA-256 hex digest of a plaintext ACL password.
@@ -707,6 +754,227 @@ export class AclManager {
     this.users.set(username, draft);
   }
 
+  /**
+   * Sanitizes a list of ACL rule modifiers into a canonical, password-redacted string.
+   * Plaintext passwords (`>pass`) are converted to SHA-256 `#hash` tokens.
+   */
+  public sanitizeRules(username: string, ...rules: string[]): string {
+    validateAclUsername(username);
+    const draft = this.createEmptyUser(username);
+    for (const rawRule of rules) {
+      this.applyRuleToken(draft, rawRule);
+    }
+    return this.formatUserRule(draft);
+  }
+
+  /**
+   * Evaluates whether `username` is enabled and permitted to run `commandName`
+   * against the requested keys (`read` / `write` / `readwrite`) and Pub/Sub channels.
+   * Returns exact `-NOPERM` diagnostics on denial.
+   */
+  public checkPermission(
+    username: string,
+    commandName: string,
+    subcommand?: string,
+    keys: readonly AclKeyAccess[] = [],
+    channels: readonly AclChannelAccess[] = []
+  ): AclCheckResult {
+    const user = this.users.get(username);
+    if (!user || !user.enabled) {
+      return {
+        allowed: false,
+        reason: 'disabled',
+        error: `NOPERM User '${username}' is disabled or does not exist`,
+      };
+    }
+
+    const cmd = commandName.toLowerCase();
+    const sub = subcommand !== undefined && subcommand.length > 0 ? subcommand.toLowerCase() : undefined;
+    const subcommands = PARENT_SUBCOMMANDS_MAP.get(cmd);
+    const cmdLabel = sub && subcommands ? `${cmd}|${sub}` : cmd;
+
+    let commandAllowed = false;
+    if (subcommands) {
+      if (sub !== undefined) {
+        const fullKey = `${cmd}|${sub}`;
+        if (COMMAND_CATEGORY_MAP.has(fullKey)) {
+          commandAllowed = user.enabledCommands.has(fullKey);
+        } else {
+          commandAllowed = user.enabledCommands.has(cmd);
+        }
+      } else {
+        commandAllowed =
+          user.enabledCommands.has(cmd) || subcommands.some((fullKey) => user.enabledCommands.has(fullKey));
+      }
+    } else if (COMMAND_CATEGORY_MAP.has(cmd)) {
+      commandAllowed = user.enabledCommands.has(cmd);
+    } else {
+      commandAllowed = user.allowUnregistered;
+    }
+
+    if (!commandAllowed) {
+      return {
+        allowed: false,
+        reason: 'command',
+        error: `NOPERM User ${username} has no permissions to run the '${cmdLabel}' command`,
+      };
+    }
+
+    for (const keyAccess of keys) {
+      if (!this.isKeyAllowed(user, keyAccess.key, keyAccess.mode)) {
+        return {
+          allowed: false,
+          reason: 'key',
+          error: `NOPERM User ${username} has no permissions to access key '${keyAccess.key}' (${keyAccess.mode}) in '${cmdLabel}'`,
+        };
+      }
+    }
+
+    for (const chanAccess of channels) {
+      if (!this.isChannelAllowed(user, chanAccess.channel, Boolean(chanAccess.isPattern))) {
+        return {
+          allowed: false,
+          reason: 'channel',
+          error: `NOPERM User ${username} has no permissions to access channel '${chanAccess.channel}' in '${cmdLabel}'`,
+        };
+      }
+    }
+
+    return { allowed: true };
+  }
+
+  /**
+   * Checks whether `user` is permitted to access `key` with the given `mode`.
+   */
+  public isKeyAllowed(user: AclUserRecord, key: string, mode: AclKeyAccessMode): boolean {
+    if (user.keyRules.length === 0) return false;
+
+    let canRead = mode === 'write';
+    let canWrite = mode === 'read';
+
+    for (const rule of user.keyRules) {
+      if (!matchAclGlob(rule.pattern, key)) continue;
+      if (rule.read) canRead = true;
+      if (rule.write) canWrite = true;
+      if (canRead && canWrite) return true;
+    }
+
+    return canRead && canWrite;
+  }
+
+  /**
+   * Checks whether `user` is permitted to access a Pub/Sub channel or PSUBSCRIBE pattern.
+   */
+  public isChannelAllowed(user: AclUserRecord, channelOrPattern: string, isPattern: boolean): boolean {
+    if (user.channelPatterns.length === 0) return false;
+
+    for (const granted of user.channelPatterns) {
+      if (granted === '*') return true;
+      if (granted === channelOrPattern) return true;
+
+      if (!isPattern) {
+        if (matchAclGlob(granted, channelOrPattern)) return true;
+      } else {
+        // For PSUBSCRIBE patterns: if target has no glob metacharacters, treat as literal channel;
+        // otherwise require a granted wildcard '*' pattern that covers the requested glob pattern.
+        if (!GLOB_META_REGEX.test(channelOrPattern)) {
+          if (matchAclGlob(granted, channelOrPattern)) return true;
+        } else if (granted.includes('*') && matchAclGlob(granted, channelOrPattern)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private addKeyRule(user: AclUserRecord, pattern: string, read: boolean, write: boolean): void {
+    if (pattern.length === 0) {
+      throw new Error('ERR Error in ACL SETUSER modifier: empty key pattern');
+    }
+    const existing = user.keyRules.find((kr) => kr.pattern === pattern);
+    if (existing) {
+      if (read) existing.read = true;
+      if (write) existing.write = true;
+      return;
+    }
+    user.keyRules.push({ pattern, read, write });
+  }
+
+  private addChannelPattern(user: AclUserRecord, pattern: string): void {
+    if (pattern.length === 0) {
+      throw new Error('ERR Error in ACL SETUSER modifier: empty channel pattern');
+    }
+    if (!user.channelPatterns.includes(pattern)) {
+      user.channelPatterns.push(pattern);
+    }
+  }
+
+  private applyCommandRule(user: AclUserRecord, rawRule: string): void {
+    const isAdd = rawRule.startsWith('+');
+    const body = rawRule.slice(1).toLowerCase();
+
+    if (body.length === 0) {
+      throw new Error(`ERR Error in ACL SETUSER modifier '${rawRule}': empty command rule`);
+    }
+
+    if (body === '@all') {
+      if (isAdd) {
+        user.enabledCommands = new Set<string>(COMMAND_CATEGORY_MAP.keys());
+        user.allowUnregistered = true;
+        user.commandRules = ['+@all'];
+      } else {
+        user.enabledCommands.clear();
+        user.allowUnregistered = false;
+        user.commandRules = ['-@all'];
+      }
+      return;
+    }
+
+    if (body.startsWith('@')) {
+      const cat = body.slice(1) as AclCategoryName;
+      const cmds = CATEGORY_COMMANDS_MAP.get(cat);
+      if (!cmds) {
+        throw new Error(`ERR Error in ACL SETUSER modifier '${rawRule}': unknown category '${cat}'`);
+      }
+      for (const cmd of cmds) {
+        if (isAdd) {
+          user.enabledCommands.add(cmd);
+        } else {
+          user.enabledCommands.delete(cmd);
+        }
+      }
+      user.commandRules.push(`${isAdd ? '+' : '-'}@${cat}`);
+      return;
+    }
+
+    if (!COMMAND_CATEGORY_MAP.has(body)) {
+      throw new Error(`ERR Error in ACL SETUSER modifier '${rawRule}': unknown command '${body}'`);
+    }
+
+    const subcommands = PARENT_SUBCOMMANDS_MAP.get(body);
+    if (isAdd) {
+      user.enabledCommands.add(body);
+      if (subcommands) {
+        for (const sub of subcommands) {
+          user.enabledCommands.add(sub);
+        }
+      }
+    } else {
+      user.enabledCommands.delete(body);
+      if (subcommands) {
+        for (const sub of subcommands) {
+          user.enabledCommands.delete(sub);
+        }
+      }
+      const pipeIdx = body.indexOf('|');
+      if (pipeIdx !== -1) {
+        user.enabledCommands.delete(body.slice(0, pipeIdx));
+      }
+    }
+    user.commandRules.push(`${isAdd ? '+' : '-'}${body}`);
+  }
+
   protected applyRuleToken(user: AclUserRecord, rawRule: string): void {
     if (rawRule.length === 0) {
       throw new Error(`ERR Error in ACL SETUSER modifier '${rawRule}': empty rule`);
@@ -728,6 +996,30 @@ export class AclManager {
     if (rawRule === 'resetpass') {
       user.nopass = false;
       user.passwords.clear();
+      return;
+    }
+    if (rawRule === 'allkeys') {
+      this.addKeyRule(user, '*', true, true);
+      return;
+    }
+    if (rawRule === 'resetkeys') {
+      user.keyRules = [];
+      return;
+    }
+    if (rawRule === 'allchannels') {
+      this.addChannelPattern(user, '*');
+      return;
+    }
+    if (rawRule === 'resetchannels') {
+      user.channelPatterns = [];
+      return;
+    }
+    if (rawRule === 'allcommands') {
+      this.applyCommandRule(user, '+@all');
+      return;
+    }
+    if (rawRule === 'nocommands') {
+      this.applyCommandRule(user, '-@all');
       return;
     }
     if (rawRule === 'reset') {
@@ -774,6 +1066,30 @@ export class AclManager {
         throw new Error(`ERR Error in ACL SETUSER modifier '${rawRule}': invalid SHA-256 hash`);
       }
       user.passwords.delete(hash.toLowerCase());
+      return;
+    }
+    if (rawRule.startsWith('~')) {
+      this.addKeyRule(user, rawRule.slice(1), true, true);
+      return;
+    }
+    const permMatch = KEY_RULE_PREFIX_REGEX.exec(rawRule);
+    if (permMatch) {
+      const modeToken = permMatch[1].toUpperCase();
+      const pattern = permMatch[2];
+      this.addKeyRule(
+        user,
+        pattern,
+        modeToken.includes('R'),
+        modeToken.includes('W')
+      );
+      return;
+    }
+    if (rawRule.startsWith('&')) {
+      this.addChannelPattern(user, rawRule.slice(1));
+      return;
+    }
+    if (rawRule.startsWith('+') || rawRule.startsWith('-')) {
+      this.applyCommandRule(user, rawRule);
       return;
     }
 
