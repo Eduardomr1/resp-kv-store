@@ -77,6 +77,8 @@ import type { KeyspaceNotifier, KeyspaceEventCategory } from '../pubsub/keyspace
 const MIN_INT64 = -9223372036854775808n;
 const MAX_INT64 = 9223372036854775807n;
 const STRICT_INT64_REGEX = /^[+-]?\d+$/;
+const STRICT_FLOAT_REGEX = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const MAX_REDIS_STRING_BYTES = 512 * 1024 * 1024;
 
 export function parseSignedInt64(raw: string): bigint {
   if (!STRICT_INT64_REGEX.test(raw)) {
@@ -87,6 +89,32 @@ export function parseSignedInt64(raw: string): bigint {
     throw new Error('ERR value is not an integer or out of range');
   }
   return val;
+}
+
+export function parseStrictFiniteFloat(
+  raw: string,
+  errorMessage: string = 'ERR value is not a valid float'
+): number {
+  if (!STRICT_FLOAT_REGEX.test(raw)) {
+    throw new Error(errorMessage);
+  }
+  const val = Number(raw);
+  if (!Number.isFinite(val)) {
+    throw new Error(errorMessage);
+  }
+  return val;
+}
+
+export function formatRedisFloat(value: number): string {
+  if (!Number.isFinite(value)) {
+    throw new Error('ERR increment would produce NaN or Infinity');
+  }
+  if (value === 0) return '0';
+  if (Number.isInteger(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER) {
+    return value.toString();
+  }
+  const normalized = Number(value.toPrecision(15));
+  return normalized === 0 ? '0' : normalized.toString();
 }
 
 /**
@@ -677,6 +705,135 @@ export class StorageEngine {
     return val;
   }
 
+  public setnx(key: string, value: Buffer | string): boolean {
+    return this.setInternal(key, value, { nx: true }, 'set');
+  }
+
+  public setex(key: string, seconds: number, value: Buffer | string): void {
+    if (!Number.isInteger(seconds) || seconds <= 0) {
+      throw new Error("ERR invalid expire time in 'setex' command");
+    }
+    this.setInternal(key, value, { ex: seconds }, 'set');
+  }
+
+  public psetex(key: string, milliseconds: number, value: Buffer | string): void {
+    if (!Number.isInteger(milliseconds) || milliseconds <= 0) {
+      throw new Error("ERR invalid expire time in 'psetex' command");
+    }
+    this.setInternal(key, value, { px: milliseconds }, 'set');
+  }
+
+  public getrange(key: string, start: number, end: number): Buffer {
+    if (!Number.isInteger(start) || !Number.isInteger(end)) {
+      throw new Error('ERR value is not an integer or out of range');
+    }
+
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      this.statsCounters.misses++;
+      this.emitKeyspace('missed', 'missed', key);
+      return Buffer.alloc(0);
+    }
+    if (entry.data.type !== 'string') {
+      throw new WrongTypeError();
+    }
+
+    this.statsCounters.hits++;
+    this.recordAccess(entry);
+
+    const buf = entry.data.value;
+    const len = buf.length;
+    if (len === 0) return Buffer.alloc(0);
+    if (start < 0 && end < 0 && start > end) {
+      return Buffer.alloc(0);
+    }
+
+    let s = start < 0 ? len + start : start;
+    let e = end < 0 ? len + end : end;
+    if (s < 0) s = 0;
+    if (e < 0) e = 0;
+    if (e >= len) e = len - 1;
+    if (s > e) return Buffer.alloc(0);
+
+    return Buffer.from(buf.subarray(s, e + 1));
+  }
+
+  public setrange(key: string, offset: number, value: Buffer | string): number {
+    if (!Number.isInteger(offset) || offset < 0) {
+      throw new Error('ERR offset is out of range');
+    }
+
+    const valBuf = Buffer.isBuffer(value) ? value : Buffer.from(value, 'utf8');
+    if (offset + valBuf.length > MAX_REDIS_STRING_BYTES) {
+      throw new Error('ERR string exceeds maximum allowed size (proto-max-bulk-len)');
+    }
+
+    let entry = this.store.get(key);
+    if (entry && this.isExpired(key, entry)) {
+      entry = undefined;
+    }
+
+    if (!entry) {
+      if (valBuf.length === 0) {
+        return 0;
+      }
+      const newBuf = Buffer.alloc(offset + valBuf.length);
+      valBuf.copy(newBuf, offset);
+      this.setInternal(key, newBuf, {}, 'setrange');
+      return newBuf.length;
+    }
+
+    if (entry.data.type !== 'string') {
+      throw new WrongTypeError();
+    }
+
+    if (valBuf.length === 0) {
+      this.recordAccess(entry);
+      return entry.data.value.length;
+    }
+
+    const existingBuf = entry.data.value;
+    const newLen = Math.max(existingBuf.length, offset + valBuf.length);
+    const newBuf = Buffer.alloc(newLen);
+    existingBuf.copy(newBuf, 0);
+    valBuf.copy(newBuf, offset);
+
+    this.setInternal(key, newBuf, { keepttl: true }, 'setrange');
+    return newBuf.length;
+  }
+
+  public incrbyfloat(key: string, increment: number | string): string {
+    const delta =
+      typeof increment === 'number'
+        ? (() => {
+            if (!Number.isFinite(increment)) {
+              throw new Error('ERR value is not a valid float');
+            }
+            return increment;
+          })()
+        : parseStrictFiniteFloat(increment, 'ERR value is not a valid float');
+
+    let entry = this.store.get(key);
+    if (entry && this.isExpired(key, entry)) {
+      entry = undefined;
+    }
+
+    let current = 0;
+    if (entry) {
+      if (entry.data.type !== 'string') {
+        throw new WrongTypeError();
+      }
+      current = parseStrictFiniteFloat(
+        entry.data.value.toString('utf8'),
+        'ERR value is not a valid float'
+      );
+    }
+
+    const formatted = formatRedisFloat(current + delta);
+    this.setInternal(key, Buffer.from(formatted, 'ascii'), { keepttl: true }, 'incrbyfloat');
+    return formatted;
+  }
+
   // ==========================================
   // BITMAP OPERATIONS
   // ==========================================
@@ -1084,6 +1241,50 @@ export class StorageEngine {
     this.hsetInternal(key, field, Buffer.from(next.toString(), 'ascii'), 'hincrby');
     const asNum = Number(next);
     return Number.isSafeInteger(asNum) ? asNum : next;
+  }
+
+  public hincrbyfloat(key: string, field: string, increment: number | string): string {
+    const delta =
+      typeof increment === 'number'
+        ? (() => {
+            if (!Number.isFinite(increment)) {
+              throw new Error('ERR value is not a valid float');
+            }
+            return increment;
+          })()
+        : parseStrictFiniteFloat(increment, 'ERR value is not a valid float');
+
+    let entry = this.store.get(key);
+    if (entry && this.isExpired(key, entry)) {
+      entry = undefined;
+    }
+
+    let current = 0;
+    if (entry) {
+      if (entry.data.type !== 'hash') throw new WrongTypeError();
+      const existingField = (entry.data.value as Map<string, Buffer>).get(field);
+      if (existingField !== undefined) {
+        current = parseStrictFiniteFloat(
+          existingField.toString('utf8'),
+          'ERR hash value is not a float'
+        );
+      }
+    }
+
+    const formatted = formatRedisFloat(current + delta);
+
+    if (entry) {
+      const prev = (entry.data.value as Map<string, Buffer>).get(field);
+      if (prev) {
+        this.statsCounters.memoryEstimateBytes = Math.max(
+          0,
+          this.statsCounters.memoryEstimateBytes - (Buffer.byteLength(field) + prev.length + 32)
+        );
+      }
+    }
+
+    this.hsetInternal(key, field, Buffer.from(formatted, 'ascii'), 'hincrbyfloat');
+    return formatted;
   }
 
   public hstrlen(key: string, field: string): number {
@@ -2704,7 +2905,7 @@ export class StorageEngine {
     const clonedData = RDBDecoder.restorePayload(serialized);
 
     if (destExists && destEntry) {
-      this.deleteInternal(destination, false, false);
+      this.reclaimMemoryEstimate(destination, destEntry.data);
     }
 
     this.trackMemoryEstimate(destination, clonedData);
@@ -2712,7 +2913,14 @@ export class StorageEngine {
       this.memoryGovernor.evictIfNeeded();
     } catch (err) {
       this.reclaimMemoryEstimate(destination, clonedData);
+      if (destExists && destEntry) {
+        this.trackMemoryEstimate(destination, destEntry.data);
+      }
       throw err;
+    }
+
+    if (destExists && destEntry && destEntry.data.type === 'TSDB-TYPE') {
+      this.unindexTimeSeriesLabels(destination);
     }
 
     const now = Date.now();
@@ -2732,6 +2940,9 @@ export class StorageEngine {
     }
     if (clonedEntry.expiresAt !== null) {
       this.addToExpiringList(destination, clonedEntry.expiresAt);
+    } else if (this.expires.has(destination)) {
+      this.expires.delete(destination);
+      this.removeFromExpiringList(destination);
     }
 
     this.logAOF(replace ? ['COPY', source, destination, 'REPLACE'] : ['COPY', source, destination]);
