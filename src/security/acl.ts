@@ -1,0 +1,782 @@
+import crypto from 'node:crypto';
+
+/**
+ * Key access mode required by a command for ACL key-pattern enforcement.
+ */
+export type AclKeyAccessMode = 'read' | 'write' | 'readwrite';
+
+/**
+ * Key glob permission entry (`~pat`, `%R~pat`, `%W~pat`).
+ */
+export interface AclKeyRule {
+  pattern: string;
+  read: boolean;
+  write: boolean;
+}
+
+/**
+ * Structured representation returned by `ACL GETUSER <username>`.
+ */
+export interface AclUserGetResult {
+  flags: string[];
+  passwords: string[];
+  commands: string;
+  keys: string[];
+  channels: string[];
+}
+
+/**
+ * Immutable public snapshot of an ACL user entry.
+ */
+export interface AclUserSnapshot {
+  username: string;
+  enabled: boolean;
+  nopass: boolean;
+  passwords: string[];
+  keyRules: AclKeyRule[];
+  channelPatterns: string[];
+  commandRules: string[];
+  allowedCommands: string[];
+  allowUnregistered: boolean;
+  sanitizePayload: boolean | null;
+}
+
+/**
+ * Internal mutable state for an ACL user.
+ */
+export interface AclUserRecord {
+  username: string;
+  enabled: boolean;
+  nopass: boolean;
+  passwords: Set<string>;
+  keyRules: AclKeyRule[];
+  channelPatterns: string[];
+  enabledCommands: Set<string>;
+  allowUnregistered: boolean;
+  commandRules: string[];
+  sanitizePayload: boolean | null;
+}
+
+const SHA256_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
+const INVALID_USERNAME_REGEX = /[\s\0]/;
+
+/**
+ * Computes the lowercase SHA-256 hex digest of a plaintext ACL password.
+ */
+export function hashAclPassword(password: string): string {
+  return crypto.createHash('sha256').update(password, 'utf8').digest('hex');
+}
+
+/**
+ * Verifies a plaintext password against stored SHA-256 hex digests in constant time.
+ * Iterates across all stored hashes without early return to avoid timing side-channels.
+ */
+export function verifyAclPassword(password: string, storedHashes: ReadonlySet<string>): boolean {
+  const candidate = crypto.createHash('sha256').update(password, 'utf8').digest();
+  if (storedHashes.size === 0) {
+    // Perform a dummy constant-time comparison so empty sets take comparable time
+    crypto.timingSafeEqual(candidate, Buffer.alloc(32));
+    return false;
+  }
+
+  let matched = false;
+  for (const hex of storedHashes) {
+    if (!SHA256_HEX_REGEX.test(hex)) continue;
+    const expected = Buffer.from(hex, 'hex');
+    if (expected.length === candidate.length && crypto.timingSafeEqual(candidate, expected)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+/**
+ * Validates that an ACL username is non-empty and free of whitespace or null bytes.
+ */
+export function validateAclUsername(username: string): void {
+  if (username.length === 0 || INVALID_USERNAME_REGEX.test(username)) {
+    throw new Error('ERR Usernames cannot be empty or contain spaces, newlines, or null bytes');
+  }
+}
+
+/**
+ * Ordered list of public Redis ACL category names exposed by `ACL CAT`.
+ */
+export const ACL_CATEGORY_NAMES = [
+  'read',
+  'write',
+  'admin',
+  'dangerous',
+  'pubsub',
+  'stream',
+  'json',
+  'vectorset',
+  'timeseries',
+  'bloom',
+  'tdigest',
+  'scripting',
+  'fast',
+  'slow',
+  'blocking',
+  'connection',
+  'transaction',
+  'keyspace',
+  'string',
+  'hash',
+  'list',
+  'set',
+  'sortedset',
+  'geo',
+  'bitmap',
+  'hyperloglog',
+] as const;
+
+export type AclCategoryName = (typeof ACL_CATEGORY_NAMES)[number];
+
+/**
+ * Canonical command and subcommand -> ACL categories mapping.
+ * Every command supported by TCPServer (plus scripting placeholders) is registered here.
+ */
+const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
+  // Connection & Base
+  ping: ['fast', 'connection'],
+  echo: ['fast', 'connection'],
+  quit: ['fast', 'connection'],
+  auth: ['fast', 'connection'],
+  command: ['slow', 'connection'],
+
+  // Client Tracking (parent + subcommands)
+  client: ['admin', 'slow', 'connection'],
+  'client|id': ['fast', 'connection'],
+  'client|setname': ['fast', 'connection'],
+  'client|getname': ['fast', 'connection'],
+  'client|list': ['admin', 'slow', 'connection'],
+
+  // ACL Administration (parent + subcommands)
+  acl: ['admin', 'slow', 'dangerous'],
+  'acl|setuser': ['admin', 'slow', 'dangerous'],
+  'acl|getuser': ['admin', 'slow', 'dangerous'],
+  'acl|list': ['admin', 'slow', 'dangerous'],
+  'acl|deluser': ['admin', 'slow', 'dangerous'],
+  'acl|users': ['admin', 'slow', 'dangerous'],
+  'acl|cat': ['admin', 'slow', 'dangerous'],
+  'acl|whoami': ['fast'],
+
+  // Transactions
+  multi: ['fast', 'transaction'],
+  exec: ['slow', 'transaction'],
+  discard: ['fast', 'transaction'],
+  watch: ['fast', 'transaction'],
+  unwatch: ['fast', 'transaction'],
+
+  // Pub/Sub
+  subscribe: ['pubsub', 'slow'],
+  unsubscribe: ['pubsub', 'slow'],
+  psubscribe: ['pubsub', 'slow'],
+  punsubscribe: ['pubsub', 'slow'],
+  publish: ['pubsub', 'fast'],
+
+  // Strings
+  get: ['read', 'fast', 'string'],
+  mget: ['read', 'fast', 'string'],
+  strlen: ['read', 'fast', 'string'],
+  set: ['write', 'slow', 'string'],
+  mset: ['write', 'slow', 'string'],
+  msetnx: ['write', 'slow', 'string'],
+  incr: ['write', 'fast', 'string'],
+  incrby: ['write', 'fast', 'string'],
+  decr: ['write', 'fast', 'string'],
+  decrby: ['write', 'fast', 'string'],
+  append: ['write', 'fast', 'string'],
+  getdel: ['write', 'fast', 'string'],
+  getex: ['write', 'fast', 'string'],
+
+  // Bitmaps
+  getbit: ['read', 'fast', 'bitmap'],
+  bitcount: ['read', 'slow', 'bitmap'],
+  bitpos: ['read', 'slow', 'bitmap'],
+  setbit: ['write', 'slow', 'bitmap'],
+  bitop: ['write', 'slow', 'bitmap'],
+
+  // HyperLogLog
+  pfcount: ['read', 'slow', 'hyperloglog'],
+  pfadd: ['write', 'fast', 'hyperloglog'],
+  pfmerge: ['write', 'slow', 'hyperloglog'],
+
+  // Hashes
+  hget: ['read', 'fast', 'hash'],
+  hmget: ['read', 'fast', 'hash'],
+  hexists: ['read', 'fast', 'hash'],
+  hgetall: ['read', 'slow', 'hash'],
+  hkeys: ['read', 'slow', 'hash'],
+  hvals: ['read', 'slow', 'hash'],
+  hlen: ['read', 'fast', 'hash'],
+  hstrlen: ['read', 'fast', 'hash'],
+  hrandfield: ['read', 'slow', 'hash'],
+  hscan: ['read', 'slow', 'hash'],
+  hset: ['write', 'fast', 'hash'],
+  hsetnx: ['write', 'fast', 'hash'],
+  hincrby: ['write', 'fast', 'hash'],
+  hdel: ['write', 'fast', 'hash'],
+
+  // Lists
+  lrange: ['read', 'slow', 'list'],
+  llen: ['read', 'fast', 'list'],
+  lindex: ['read', 'slow', 'list'],
+  lpush: ['write', 'fast', 'list'],
+  rpush: ['write', 'fast', 'list'],
+  lpop: ['write', 'fast', 'list'],
+  rpop: ['write', 'fast', 'list'],
+  lset: ['write', 'slow', 'list'],
+  ltrim: ['write', 'slow', 'list'],
+  lmove: ['write', 'slow', 'list'],
+  blpop: ['write', 'slow', 'list', 'blocking'],
+  brpop: ['write', 'slow', 'list', 'blocking'],
+
+  // Sets
+  smembers: ['read', 'slow', 'set'],
+  sismember: ['read', 'fast', 'set'],
+  scard: ['read', 'fast', 'set'],
+  smismember: ['read', 'fast', 'set'],
+  srandmember: ['read', 'slow', 'set'],
+  sscan: ['read', 'slow', 'set'],
+  sunion: ['read', 'slow', 'set'],
+  sinter: ['read', 'slow', 'set'],
+  sdiff: ['read', 'slow', 'set'],
+  sadd: ['write', 'fast', 'set'],
+  srem: ['write', 'fast', 'set'],
+  spop: ['write', 'fast', 'set'],
+  smove: ['write', 'fast', 'set'],
+  sunionstore: ['write', 'slow', 'set'],
+  sinterstore: ['write', 'slow', 'set'],
+  sdiffstore: ['write', 'slow', 'set'],
+
+  // Sorted Sets
+  zscore: ['read', 'fast', 'sortedset'],
+  zrange: ['read', 'slow', 'sortedset'],
+  zcard: ['read', 'fast', 'sortedset'],
+  zrank: ['read', 'fast', 'sortedset'],
+  zrevrank: ['read', 'fast', 'sortedset'],
+  zrevrange: ['read', 'slow', 'sortedset'],
+  zrangebyscore: ['read', 'slow', 'sortedset'],
+  zrevrangebyscore: ['read', 'slow', 'sortedset'],
+  zcount: ['read', 'fast', 'sortedset'],
+  zscan: ['read', 'slow', 'sortedset'],
+  zadd: ['write', 'fast', 'sortedset'],
+  zrem: ['write', 'fast', 'sortedset'],
+  zincrby: ['write', 'fast', 'sortedset'],
+  zpopmin: ['write', 'fast', 'sortedset'],
+  zpopmax: ['write', 'fast', 'sortedset'],
+  zmpop: ['write', 'slow', 'sortedset'],
+
+  // Geospatial
+  geoadd: ['write', 'slow', 'geo'],
+  geopos: ['read', 'slow', 'geo'],
+  geodist: ['read', 'slow', 'geo'],
+  geosearch: ['read', 'slow', 'geo'],
+
+  // Probabilistic Modules (Bloom, CMS, Cuckoo, TopK)
+  'bf.reserve': ['write', 'fast', 'bloom'],
+  'bf.add': ['write', 'fast', 'bloom'],
+  'bf.madd': ['write', 'slow', 'bloom'],
+  'bf.exists': ['read', 'fast', 'bloom'],
+  'bf.mexists': ['read', 'slow', 'bloom'],
+  'bf.info': ['read', 'fast', 'bloom'],
+  'cms.initbydim': ['write', 'fast', 'bloom'],
+  'cms.initbyprob': ['write', 'fast', 'bloom'],
+  'cms.incrby': ['write', 'fast', 'bloom'],
+  'cms.query': ['read', 'fast', 'bloom'],
+  'cms.info': ['read', 'fast', 'bloom'],
+  'cms.merge': ['write', 'slow', 'bloom'],
+  'cf.reserve': ['write', 'fast', 'bloom'],
+  'cf.add': ['write', 'fast', 'bloom'],
+  'cf.addnx': ['write', 'fast', 'bloom'],
+  'cf.insert': ['write', 'slow', 'bloom'],
+  'cf.exists': ['read', 'fast', 'bloom'],
+  'cf.mexists': ['read', 'slow', 'bloom'],
+  'cf.del': ['write', 'fast', 'bloom'],
+  'cf.count': ['read', 'fast', 'bloom'],
+  'cf.info': ['read', 'fast', 'bloom'],
+  'topk.reserve': ['write', 'fast', 'bloom'],
+  'topk.add': ['write', 'fast', 'bloom'],
+  'topk.incrby': ['write', 'fast', 'bloom'],
+  'topk.query': ['read', 'fast', 'bloom'],
+  'topk.count': ['read', 'fast', 'bloom'],
+  'topk.list': ['read', 'slow', 'bloom'],
+  'topk.info': ['read', 'fast', 'bloom'],
+
+  // T-Digest
+  'tdigest.create': ['write', 'fast', 'tdigest', 'bloom'],
+  'tdigest.add': ['write', 'fast', 'tdigest', 'bloom'],
+  'tdigest.reset': ['write', 'fast', 'tdigest', 'bloom'],
+  'tdigest.merge': ['write', 'slow', 'tdigest', 'bloom'],
+  'tdigest.quantile': ['read', 'fast', 'tdigest', 'bloom'],
+  'tdigest.cdf': ['read', 'fast', 'tdigest', 'bloom'],
+  'tdigest.min': ['read', 'fast', 'tdigest', 'bloom'],
+  'tdigest.max': ['read', 'fast', 'tdigest', 'bloom'],
+  'tdigest.rank': ['read', 'fast', 'tdigest', 'bloom'],
+  'tdigest.revrank': ['read', 'fast', 'tdigest', 'bloom'],
+  'tdigest.byrank': ['read', 'fast', 'tdigest', 'bloom'],
+  'tdigest.byrevrank': ['read', 'fast', 'tdigest', 'bloom'],
+  'tdigest.trimmed_mean': ['read', 'fast', 'tdigest', 'bloom'],
+  'tdigest.info': ['read', 'fast', 'tdigest', 'bloom'],
+
+  // TimeSeries
+  'ts.create': ['write', 'fast', 'timeseries'],
+  'ts.add': ['write', 'fast', 'timeseries'],
+  'ts.madd': ['write', 'slow', 'timeseries'],
+  'ts.incrby': ['write', 'fast', 'timeseries'],
+  'ts.decrby': ['write', 'fast', 'timeseries'],
+  'ts.get': ['read', 'fast', 'timeseries'],
+  'ts.range': ['read', 'slow', 'timeseries'],
+  'ts.revrange': ['read', 'slow', 'timeseries'],
+  'ts.queryindex': ['read', 'slow', 'timeseries'],
+  'ts.mrange': ['read', 'slow', 'timeseries'],
+  'ts.info': ['read', 'fast', 'timeseries'],
+
+  // RedisJSON
+  'json.set': ['write', 'slow', 'json'],
+  'json.get': ['read', 'slow', 'json'],
+  'json.mget': ['read', 'slow', 'json'],
+  'json.del': ['write', 'slow', 'json'],
+  'json.forget': ['write', 'slow', 'json'],
+  'json.clear': ['write', 'slow', 'json'],
+  'json.type': ['read', 'fast', 'json'],
+  'json.numincrby': ['write', 'fast', 'json'],
+  'json.nummultby': ['write', 'fast', 'json'],
+  'json.toggle': ['write', 'fast', 'json'],
+  'json.strappend': ['write', 'fast', 'json'],
+  'json.strlen': ['read', 'fast', 'json'],
+  'json.arrappend': ['write', 'fast', 'json'],
+  'json.arrinsert': ['write', 'slow', 'json'],
+  'json.arrlen': ['read', 'fast', 'json'],
+  'json.arrpop': ['write', 'fast', 'json'],
+  'json.arrindex': ['read', 'slow', 'json'],
+  'json.arrtrim': ['write', 'slow', 'json'],
+  'json.objkeys': ['read', 'slow', 'json'],
+  'json.objlen': ['read', 'fast', 'json'],
+
+  // Vector Similarity Sets
+  vadd: ['write', 'slow', 'vectorset'],
+  vsim: ['read', 'slow', 'vectorset'],
+  vcard: ['read', 'fast', 'vectorset'],
+  vrem: ['write', 'fast', 'vectorset'],
+  vdim: ['read', 'fast', 'vectorset'],
+  vemb: ['read', 'fast', 'vectorset'],
+  vgetattr: ['read', 'fast', 'vectorset'],
+  vsetattr: ['write', 'fast', 'vectorset'],
+  vinfo: ['read', 'fast', 'vectorset'],
+
+  // Streams
+  xadd: ['write', 'fast', 'stream'],
+  xrange: ['read', 'slow', 'stream'],
+  xrevrange: ['read', 'slow', 'stream'],
+  xlen: ['read', 'fast', 'stream'],
+  xread: ['read', 'slow', 'stream', 'blocking'],
+
+  // Keyspace & Generic Management
+  type: ['read', 'fast', 'keyspace'],
+  del: ['write', 'slow', 'keyspace'],
+  exists: ['read', 'fast', 'keyspace'],
+  ttl: ['read', 'fast', 'keyspace'],
+  pttl: ['read', 'fast', 'keyspace'],
+  expire: ['write', 'fast', 'keyspace'],
+  pexpire: ['write', 'fast', 'keyspace'],
+  expireat: ['write', 'fast', 'keyspace'],
+  pexpireat: ['write', 'fast', 'keyspace'],
+  expiretime: ['read', 'fast', 'keyspace'],
+  pexpiretime: ['read', 'fast', 'keyspace'],
+  persist: ['write', 'fast', 'keyspace'],
+  scan: ['read', 'slow', 'keyspace'],
+  keys: ['read', 'slow', 'dangerous', 'keyspace'],
+  dbsize: ['read', 'fast', 'keyspace'],
+  dump: ['read', 'slow', 'keyspace'],
+  restore: ['write', 'slow', 'dangerous', 'keyspace'],
+  flushall: ['write', 'slow', 'dangerous', 'keyspace', 'admin'],
+  flushdb: ['write', 'slow', 'dangerous', 'keyspace', 'admin'],
+
+  // Introspection, Config, Persistence, Replication & Telemetry
+  memory: ['read', 'slow'],
+  'memory|usage': ['read', 'slow'],
+  object: ['read', 'slow'],
+  'object|encoding': ['read', 'slow'],
+  config: ['admin', 'slow', 'dangerous'],
+  'config|get': ['admin', 'slow', 'dangerous'],
+  'config|set': ['admin', 'slow', 'dangerous'],
+  slowlog: ['admin', 'slow', 'dangerous'],
+  'slowlog|get': ['admin', 'slow', 'dangerous'],
+  'slowlog|len': ['admin', 'slow', 'dangerous'],
+  'slowlog|reset': ['admin', 'slow', 'dangerous'],
+  bgrewriteaof: ['admin', 'slow', 'dangerous'],
+  save: ['admin', 'slow', 'dangerous'],
+  bgsave: ['admin', 'slow', 'dangerous'],
+  info: ['slow', 'dangerous', 'admin'],
+  replicaof: ['admin', 'slow', 'dangerous'],
+  replconf: ['admin', 'fast', 'dangerous'],
+  psync: ['admin', 'slow', 'dangerous'],
+
+  // Scripting category entries (for ACL category completeness)
+  eval: ['slow', 'scripting'],
+  evalsha: ['slow', 'scripting'],
+  eval_ro: ['read', 'slow', 'scripting'],
+  evalsha_ro: ['read', 'slow', 'scripting'],
+  script: ['slow', 'scripting'],
+  function: ['write', 'slow', 'scripting'],
+  fcall: ['slow', 'scripting'],
+  fcall_ro: ['read', 'slow', 'scripting'],
+};
+
+/**
+ * Map of lowercase command/subcommand name -> ReadonlySet of categories.
+ */
+export const COMMAND_CATEGORY_MAP: ReadonlyMap<string, ReadonlySet<AclCategoryName>> = new Map(
+  Object.entries(RAW_COMMAND_CATEGORIES).map(([cmd, cats]) => [cmd, new Set(cats)])
+);
+
+/**
+ * Map of category name -> ordered array of lowercase command/subcommand names.
+ */
+export const CATEGORY_COMMANDS_MAP: ReadonlyMap<AclCategoryName, readonly string[]> = (() => {
+  const index = new Map<AclCategoryName, string[]>();
+  for (const cat of ACL_CATEGORY_NAMES) {
+    index.set(cat, []);
+  }
+  for (const [cmd, cats] of Object.entries(RAW_COMMAND_CATEGORIES)) {
+    for (const cat of cats) {
+      index.get(cat)!.push(cmd);
+    }
+  }
+  return index;
+})();
+
+/**
+ * Parent commands that expose subcommands via `parent|sub` ACL rules.
+ */
+export const PARENT_SUBCOMMANDS_MAP: ReadonlyMap<string, readonly string[]> = (() => {
+  const parents = new Map<string, string[]>();
+  for (const cmd of Object.keys(RAW_COMMAND_CATEGORIES)) {
+    const pipeIdx = cmd.indexOf('|');
+    if (pipeIdx !== -1) {
+      const parent = cmd.slice(0, pipeIdx);
+      let list = parents.get(parent);
+      if (!list) {
+        list = [];
+        parents.set(parent, list);
+      }
+      list.push(cmd);
+    }
+  }
+  return parents;
+})();
+
+/**
+ * Formats a single key rule into canonical Redis ACL syntax (`~pat`, `%R~pat`, `%W~pat`).
+ */
+export function formatAclKeyRule(rule: AclKeyRule): string {
+  if (rule.read && rule.write) return `~${rule.pattern}`;
+  if (rule.read) return `%R~${rule.pattern}`;
+  return `%W~${rule.pattern}`;
+}
+
+/**
+ * Manages Redis ACL users, timing-safe SHA-256 credentials, command category registry,
+ * and serialized/sanitized ACL rules.
+ */
+export class AclManager {
+  private readonly users: Map<string, AclUserRecord> = new Map();
+
+  constructor() {
+    this.users.set('default', this.createDefaultUser());
+  }
+
+  private createDefaultUser(): AclUserRecord {
+    return {
+      username: 'default',
+      enabled: true,
+      nopass: true,
+      passwords: new Set<string>(),
+      keyRules: [{ pattern: '*', read: true, write: true }],
+      channelPatterns: ['*'],
+      enabledCommands: new Set<string>(COMMAND_CATEGORY_MAP.keys()),
+      allowUnregistered: true,
+      commandRules: ['+@all'],
+      sanitizePayload: null,
+    };
+  }
+
+  private createEmptyUser(username: string): AclUserRecord {
+    return {
+      username,
+      enabled: false,
+      nopass: false,
+      passwords: new Set<string>(),
+      keyRules: [],
+      channelPatterns: [],
+      enabledCommands: new Set<string>(),
+      allowUnregistered: false,
+      commandRules: ['-@all'],
+      sanitizePayload: null,
+    };
+  }
+
+  protected cloneUserRecord(src: AclUserRecord): AclUserRecord {
+    return {
+      username: src.username,
+      enabled: src.enabled,
+      nopass: src.nopass,
+      passwords: new Set(src.passwords),
+      keyRules: src.keyRules.map((kr) => ({ ...kr })),
+      channelPatterns: [...src.channelPatterns],
+      enabledCommands: new Set(src.enabledCommands),
+      allowUnregistered: src.allowUnregistered,
+      commandRules: [...src.commandRules],
+      sanitizePayload: src.sanitizePayload,
+    };
+  }
+
+  /**
+   * Returns true when unauthenticated TCP connections should auto-bind to `default`.
+   */
+  public isDefaultAutoAuth(): boolean {
+    const def = this.users.get('default');
+    return Boolean(def && def.enabled && def.nopass);
+  }
+
+  public hasUser(username: string): boolean {
+    return this.users.has(username);
+  }
+
+  public getUser(username: string): AclUserSnapshot | null {
+    const rec = this.users.get(username);
+    if (!rec) return null;
+    return {
+      username: rec.username,
+      enabled: rec.enabled,
+      nopass: rec.nopass,
+      passwords: Array.from(rec.passwords),
+      keyRules: rec.keyRules.map((kr) => ({ ...kr })),
+      channelPatterns: [...rec.channelPatterns],
+      commandRules: [...rec.commandRules],
+      allowedCommands: Array.from(rec.enabledCommands),
+      allowUnregistered: rec.allowUnregistered,
+      sanitizePayload: rec.sanitizePayload,
+    };
+  }
+
+  public listUsernames(): string[] {
+    return Array.from(this.users.keys());
+  }
+
+  /**
+   * Formats a user into its sanitized ACL rule string (`user <name> ...`),
+   * strictly using SHA-256 hex hashes (`#<hash>`) and never exposing plaintext passwords.
+   */
+  public formatUserRule(user: AclUserRecord): string {
+    const parts: string[] = ['user', user.username, user.enabled ? 'on' : 'off'];
+
+    if (user.nopass) {
+      parts.push('nopass');
+    } else if (user.passwords.size > 0) {
+      for (const hash of user.passwords) {
+        parts.push(`#${hash}`);
+      }
+    } else {
+      parts.push('resetpass');
+    }
+
+    if (user.sanitizePayload === true) {
+      parts.push('sanitize-payload');
+    } else if (user.sanitizePayload === false) {
+      parts.push('skip-sanitize-payload');
+    }
+
+    if (user.keyRules.length === 0) {
+      parts.push('resetkeys');
+    } else {
+      for (const kr of user.keyRules) {
+        parts.push(formatAclKeyRule(kr));
+      }
+    }
+
+    if (user.channelPatterns.length === 0) {
+      parts.push('resetchannels');
+    } else {
+      for (const ch of user.channelPatterns) {
+        parts.push(`&${ch}`);
+      }
+    }
+
+    for (const cmdRule of user.commandRules) {
+      parts.push(cmdRule);
+    }
+
+    return parts.join(' ');
+  }
+
+  public listUsers(): string[] {
+    const result: string[] = [];
+    for (const user of this.users.values()) {
+      result.push(this.formatUserRule(user));
+    }
+    return result;
+  }
+
+  public getUserInfo(username: string): AclUserGetResult | null {
+    const user = this.users.get(username);
+    if (!user) return null;
+
+    const flags: string[] = [user.enabled ? 'on' : 'off'];
+    if (user.nopass) {
+      flags.push('nopass');
+    }
+    if (user.sanitizePayload === true) {
+      flags.push('sanitize-payload');
+    } else if (user.sanitizePayload === false) {
+      flags.push('skip-sanitize-payload');
+    }
+
+    return {
+      flags,
+      passwords: Array.from(user.passwords),
+      commands: user.commandRules.join(' '),
+      keys: user.keyRules.map(formatAclKeyRule),
+      channels: user.channelPatterns.map((ch) => `&${ch}`),
+    };
+  }
+
+  public getCategories(): string[] {
+    return [...ACL_CATEGORY_NAMES];
+  }
+
+  public getCategoryCommands(category: string): string[] | null {
+    const normalized = category.toLowerCase() as AclCategoryName;
+    const cmds = CATEGORY_COMMANDS_MAP.get(normalized);
+    return cmds ? [...cmds] : null;
+  }
+
+  /**
+   * Authenticates a username + password pair using timing-safe SHA-256 comparison.
+   */
+  public authenticate(username: string, password: string): boolean {
+    const user = this.users.get(username);
+    if (!user || !user.enabled) {
+      // Perform dummy hash/verify work to reduce user-enumeration timing delta
+      verifyAclPassword(password, new Set());
+      return false;
+    }
+    if (user.nopass) {
+      return true;
+    }
+    return verifyAclPassword(password, user.passwords);
+  }
+
+  /**
+   * Deletes one or more ACL users, refusing removal of `default` or the caller's active user.
+   */
+  public deleteUser(usernames: string[], currentUsername?: string): number {
+    for (const name of usernames) {
+      if (name === 'default') {
+        throw new Error("ERR The 'default' user cannot be removed");
+      }
+      if (currentUsername !== undefined && name === currentUsername) {
+        throw new Error("ERR You can't delete the user you are authenticated with");
+      }
+    }
+
+    let deleted = 0;
+    for (const name of usernames) {
+      if (this.users.delete(name)) {
+        deleted++;
+      }
+    }
+    return deleted;
+  }
+
+  /**
+   * Creates or updates an ACL user atomically across all provided rule tokens.
+   */
+  public setUser(username: string, ...rules: string[]): void {
+    validateAclUsername(username);
+    const existing = this.users.get(username);
+    const draft = existing ? this.cloneUserRecord(existing) : this.createEmptyUser(username);
+
+    for (const rawRule of rules) {
+      this.applyRuleToken(draft, rawRule);
+    }
+
+    this.users.set(username, draft);
+  }
+
+  protected applyRuleToken(user: AclUserRecord, rawRule: string): void {
+    if (rawRule.length === 0) {
+      throw new Error(`ERR Error in ACL SETUSER modifier '${rawRule}': empty rule`);
+    }
+
+    if (rawRule === 'on') {
+      user.enabled = true;
+      return;
+    }
+    if (rawRule === 'off') {
+      user.enabled = false;
+      return;
+    }
+    if (rawRule === 'nopass') {
+      user.nopass = true;
+      user.passwords.clear();
+      return;
+    }
+    if (rawRule === 'resetpass') {
+      user.nopass = false;
+      user.passwords.clear();
+      return;
+    }
+    if (rawRule === 'reset') {
+      user.enabled = false;
+      user.nopass = false;
+      user.passwords.clear();
+      user.keyRules = [];
+      user.channelPatterns = [];
+      user.enabledCommands.clear();
+      user.allowUnregistered = false;
+      user.commandRules = ['-@all'];
+      user.sanitizePayload = null;
+      return;
+    }
+    if (rawRule === 'sanitize-payload') {
+      user.sanitizePayload = true;
+      return;
+    }
+    if (rawRule === 'skip-sanitize-payload') {
+      user.sanitizePayload = false;
+      return;
+    }
+    if (rawRule.startsWith('>')) {
+      const password = rawRule.slice(1);
+      user.passwords.add(hashAclPassword(password));
+      return;
+    }
+    if (rawRule.startsWith('<')) {
+      const password = rawRule.slice(1);
+      user.passwords.delete(hashAclPassword(password));
+      return;
+    }
+    if (rawRule.startsWith('#')) {
+      const hash = rawRule.slice(1);
+      if (!SHA256_HEX_REGEX.test(hash)) {
+        throw new Error(`ERR Error in ACL SETUSER modifier '${rawRule}': invalid SHA-256 hash`);
+      }
+      user.passwords.add(hash.toLowerCase());
+      return;
+    }
+    if (rawRule.startsWith('!')) {
+      const hash = rawRule.slice(1);
+      if (!SHA256_HEX_REGEX.test(hash)) {
+        throw new Error(`ERR Error in ACL SETUSER modifier '${rawRule}': invalid SHA-256 hash`);
+      }
+      user.passwords.delete(hash.toLowerCase());
+      return;
+    }
+
+    throw new Error(`ERR Error in ACL SETUSER modifier '${rawRule}': unrecognized ACL rule`);
+  }
+}
