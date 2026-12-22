@@ -4,6 +4,7 @@ import { RESPParser, ProtocolError } from './resp/parser.ts';
 import { RESPSerializer, RESP_CONSTANTS } from './resp/serializer.ts';
 import type { RESPValue } from './resp/types.ts';
 import { StorageEngine } from './storage/engine.ts';
+import { BitmapHelper, type BitfieldOp, type BitfieldOverflowMode } from './storage/bitmap.ts';
 import { WrongTypeError, type SetOptions, type GetExOptions, type RestoreOptions } from './storage/types.ts';
 import type { StreamEntry } from './storage/stream.ts';
 import {
@@ -244,7 +245,7 @@ export class TCPServer {
     'SADD', 'SREM', 'SPOP', 'SMOVE', 'SUNIONSTORE', 'SINTERSTORE', 'SDIFFSTORE',
     'ZADD', 'ZINCRBY', 'ZREM', 'ZPOPMIN', 'ZPOPMAX', 'ZMPOP',
     'EXPIRE', 'PEXPIRE', 'EXPIREAT', 'PEXPIREAT', 'PERSIST',
-    'FLUSHALL', 'FLUSHDB', 'XADD', 'SETBIT', 'BITOP', 'PFADD', 'PFMERGE',
+    'FLUSHALL', 'FLUSHDB', 'XADD', 'SETBIT', 'BITOP', 'BITFIELD', 'PFADD', 'PFMERGE',
     'BF.RESERVE', 'BF.ADD', 'BF.MADD', 'CMS.INITBYDIM', 'CMS.INITBYPROB', 'CMS.INCRBY', 'CMS.MERGE',
     'CF.RESERVE', 'CF.ADD', 'CF.ADDNX', 'CF.INSERT', 'CF.DEL',
     'TOPK.RESERVE', 'TOPK.ADD', 'TOPK.INCRBY',
@@ -256,6 +257,69 @@ export class TCPServer {
     'VADD', 'VREM', 'VSETATTR',
     'RESTORE'
   ]);
+
+  private static parseStrictInt64(raw: string): bigint | null {
+    if (!/^[+-]?\d+$/.test(raw)) return null;
+    try {
+      const val = BigInt(raw);
+      if (val < -9223372036854775808n || val > 9223372036854775807n) return null;
+      return val;
+    } catch {
+      return null;
+    }
+  }
+
+  private static parseBitfieldArgs(args: RESPValue[], readOnly: boolean): BitfieldOp[] {
+    const ops: BitfieldOp[] = [];
+    let i = 2;
+
+    while (i < args.length) {
+      const subcmd = (args[i] as any).value.toString('utf8').toUpperCase();
+      if (readOnly && subcmd !== 'GET') {
+        throw new Error('ERR BITFIELD_RO only supports the GET subcommand');
+      }
+
+      if (subcmd === 'GET') {
+        if (i + 2 >= args.length) throw new Error('ERR syntax error');
+        const encoding = BitmapHelper.parseBitfieldEncoding((args[i + 1] as any).value.toString('utf8'));
+        const offset = BitmapHelper.parseBitfieldOffset(
+          (args[i + 2] as any).value.toString('utf8'),
+          encoding.bits
+        );
+        ops.push({ type: 'GET', encoding, offset });
+        i += 3;
+      } else if (subcmd === 'SET' || subcmd === 'INCRBY') {
+        if (i + 3 >= args.length) throw new Error('ERR syntax error');
+        const encoding = BitmapHelper.parseBitfieldEncoding((args[i + 1] as any).value.toString('utf8'));
+        const offset = BitmapHelper.parseBitfieldOffset(
+          (args[i + 2] as any).value.toString('utf8'),
+          encoding.bits
+        );
+        const intVal = TCPServer.parseStrictInt64((args[i + 3] as any).value.toString('utf8'));
+        if (intVal === null) {
+          throw new Error('ERR value is not an integer or out of range');
+        }
+        if (subcmd === 'SET') {
+          ops.push({ type: 'SET', encoding, offset, value: intVal });
+        } else {
+          ops.push({ type: 'INCRBY', encoding, offset, increment: intVal });
+        }
+        i += 4;
+      } else if (subcmd === 'OVERFLOW') {
+        if (i + 1 >= args.length) throw new Error('ERR syntax error');
+        const mode = (args[i + 1] as any).value.toString('utf8').toUpperCase();
+        if (mode !== 'WRAP' && mode !== 'SAT' && mode !== 'FAIL') {
+          throw new Error('ERR Invalid OVERFLOW type specified');
+        }
+        ops.push({ type: 'OVERFLOW', mode: mode as BitfieldOverflowMode });
+        i += 2;
+      } else {
+        throw new Error('ERR syntax error');
+      }
+    }
+
+    return ops;
+  }
 
   private static parseStrictInt(raw: string): number | null {
     if (!/^[+-]?\d+$/.test(raw)) return null;
@@ -4750,6 +4814,37 @@ export class TCPServer {
           const srcKeys = args.slice(3).map((a: any) => a.value.toString('utf8'));
           const len = this.engine.bitop(op as any, destKey, ...srcKeys);
           return RESPSerializer.encodeInteger(len);
+        }
+
+        case 'BITFIELD': {
+          if (args.length < 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'bitfield' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          let ops: BitfieldOp[];
+          try {
+            ops = TCPServer.parseBitfieldArgs(args, false);
+          } catch (err) {
+            return RESPSerializer.encodeError((err as Error).message);
+          }
+          const { results, mutated } = this.engine.bitfieldDetailed(key, ops);
+          this.lastCommandMutated = mutated;
+          return RESPSerializer.encodeArray(results);
+        }
+
+        case 'BITFIELD_RO': {
+          if (args.length < 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'bitfield_ro' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          let ops: BitfieldOp[];
+          try {
+            ops = TCPServer.parseBitfieldArgs(args, true);
+          } catch (err) {
+            return RESPSerializer.encodeError((err as Error).message);
+          }
+          const results = this.engine.bitfield(key, ops);
+          return RESPSerializer.encodeArray(results);
         }
 
         case 'PFADD': {

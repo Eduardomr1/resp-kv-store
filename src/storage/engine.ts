@@ -1,6 +1,6 @@
 import { SkipList, parseScoreBound, type ScoreRangeOptions } from './skiplist.ts';
 import { RedisStream, type StreamEntry } from './stream.ts';
-import { BitmapHelper } from './bitmap.ts';
+import { BitmapHelper, type BitfieldOp } from './bitmap.ts';
 import { HyperLogLog } from './hll.ts';
 import { AOFManager } from './aof.ts';
 import {
@@ -746,6 +746,41 @@ export class StorageEngine {
     const result = BitmapHelper.bitOp(op, buffers);
     this.setInternal(destKey, result, {}, 'set');
     return result.length;
+  }
+
+  /**
+   * Executes BITFIELD subcommands and returns both the result array and whether
+   * the underlying key was mutated (used by server to gate replication/WATCH).
+   */
+  public bitfieldDetailed(
+    key: string,
+    ops: BitfieldOp[]
+  ): { results: (number | bigint | null)[]; mutated: boolean } {
+    let entry = this.store.get(key);
+    if (entry && this.isExpired(key, entry)) entry = undefined;
+
+    let buf: Buffer;
+    if (!entry) {
+      buf = Buffer.alloc(0);
+    } else {
+      if (entry.data.type !== 'string') throw new WrongTypeError();
+      buf = entry.data.value;
+    }
+
+    const { buffer: newBuf, results, mutated } = BitmapHelper.bitfield(buf, ops);
+    if (mutated) {
+      this.setInternal(key, newBuf, { keepttl: true }, 'bitfield');
+    } else if (entry) {
+      this.recordAccess(entry);
+    } else if (ops.some((op) => op.type === 'GET')) {
+      this.emitKeyspace('missed', 'missed', key);
+    }
+
+    return { results, mutated };
+  }
+
+  public bitfield(key: string, ops: BitfieldOp[]): (number | bigint | null)[] {
+    return this.bitfieldDetailed(key, ops).results;
   }
 
   // ==========================================

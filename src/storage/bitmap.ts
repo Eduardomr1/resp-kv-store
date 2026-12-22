@@ -187,4 +187,199 @@ export class BitmapHelper {
 
     return result;
   }
+
+  /**
+   * Parses a BITFIELD encoding specification (e.g., i8, u16, i64, u63).
+   */
+  public static parseBitfieldEncoding(raw: string): BitfieldEncoding {
+    const match = /^([iu])([1-9]\d*)$/.exec(raw);
+    if (!match) {
+      throw new Error(
+        'ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.'
+      );
+    }
+    const signed = match[1] === 'i';
+    const bits = Number(match[2]);
+    if (!Number.isSafeInteger(bits) || bits < 1 || (signed ? bits > 64 : bits > 63)) {
+      throw new Error(
+        'ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.'
+      );
+    }
+    return { signed, bits };
+  }
+
+  /**
+   * Parses a BITFIELD offset (either direct bit offset or #<index> multiplier).
+   */
+  public static parseBitfieldOffset(raw: string, encodingBits: number): number {
+    let offset: number;
+    if (raw.startsWith('#')) {
+      const idxStr = raw.slice(1);
+      if (!/^\d+$/.test(idxStr)) {
+        throw new Error('ERR bit offset is not an integer or out of range');
+      }
+      const idx = Number(idxStr);
+      offset = idx * encodingBits;
+    } else {
+      if (!/^\d+$/.test(raw)) {
+        throw new Error('ERR bit offset is not an integer or out of range');
+      }
+      offset = Number(raw);
+    }
+
+    // Redis limits string bitmaps to 512MB (2^32 bits = 4294967296).
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset + encodingBits > 4294967296) {
+      throw new Error('ERR bit offset is not an integer or out of range');
+    }
+    return offset;
+  }
+
+  /**
+   * Executes a sequence of BITFIELD operations (GET, SET, INCRBY, OVERFLOW)
+   * on a source buffer without mutating the input buffer in-place.
+   */
+  public static bitfield(
+    source: Buffer,
+    ops: BitfieldOp[]
+  ): { buffer: Buffer; results: (number | bigint | null)[]; mutated: boolean } {
+    let working = source;
+    let cloned = false;
+    let mutated = false;
+    let overflowMode: BitfieldOverflowMode = 'WRAP';
+    const results: (number | bigint | null)[] = [];
+
+    for (const op of ops) {
+      if (op.type === 'OVERFLOW') {
+        overflowMode = op.mode;
+        continue;
+      }
+
+      if (op.type === 'GET') {
+        const val = BitmapHelper.readBitfieldValue(working, op.offset, op.encoding);
+        results.push(BitmapHelper.toResultInt(val));
+        continue;
+      }
+
+      const oldVal = BitmapHelper.readBitfieldValue(working, op.offset, op.encoding);
+      const rawNext = op.type === 'SET' ? op.value : oldVal + op.increment;
+      const nextVal = BitmapHelper.applyOverflow(rawNext, op.encoding, overflowMode);
+
+      if (nextVal === null) {
+        results.push(null);
+        continue;
+      }
+
+      const endByte = Math.floor((op.offset + op.encoding.bits - 1) / 8);
+      if (endByte >= working.length) {
+        const expanded = Buffer.alloc(endByte + 1);
+        working.copy(expanded, 0, 0, working.length);
+        working = expanded;
+        cloned = true;
+      } else if (!cloned) {
+        working = Buffer.from(working);
+        cloned = true;
+      }
+
+      BitmapHelper.writeBitfieldValue(working, op.offset, op.encoding.bits, nextVal);
+      mutated = true;
+      results.push(BitmapHelper.toResultInt(op.type === 'SET' ? oldVal : nextVal));
+    }
+
+    return { buffer: working, results, mutated };
+  }
+
+  private static toResultInt(val: bigint): number | bigint {
+    const asNum = Number(val);
+    return Number.isSafeInteger(asNum) ? asNum : val;
+  }
+
+  private static readBitfieldValue(
+    buf: Buffer,
+    offset: number,
+    encoding: BitfieldEncoding
+  ): bigint {
+    const startByte = Math.floor(offset / 8);
+    if (startByte >= buf.length) {
+      return 0n;
+    }
+
+    let raw = 0n;
+    for (let k = 0; k < encoding.bits; k++) {
+      const bitPos = offset + k;
+      const byteIdx = Math.floor(bitPos / 8);
+      const bitInByte = 7 - (bitPos % 8);
+      const bit = byteIdx < buf.length ? BigInt((buf[byteIdx] >> bitInByte) & 1) : 0n;
+      raw = (raw << 1n) | bit;
+    }
+
+    if (encoding.signed) {
+      const signBit = 1n << BigInt(encoding.bits - 1);
+      if ((raw & signBit) !== 0n) {
+        return raw - (1n << BigInt(encoding.bits));
+      }
+    }
+    return raw;
+  }
+
+  private static writeBitfieldValue(
+    target: Buffer,
+    offset: number,
+    bits: number,
+    value: bigint
+  ): void {
+    const mask = (1n << BigInt(bits)) - 1n;
+    const masked = value & mask;
+    for (let k = 0; k < bits; k++) {
+      const bitPos = offset + k;
+      const byteIdx = Math.floor(bitPos / 8);
+      const bitInByte = 7 - (bitPos % 8);
+      const bit = Number((masked >> BigInt(bits - 1 - k)) & 1n);
+      if (bit === 1) {
+        target[byteIdx] |= 1 << bitInByte;
+      } else {
+        target[byteIdx] &= ~(1 << bitInByte);
+      }
+    }
+  }
+
+  private static applyOverflow(
+    val: bigint,
+    encoding: BitfieldEncoding,
+    mode: BitfieldOverflowMode
+  ): bigint | null {
+    const bitsBig = BigInt(encoding.bits);
+    const mod = 1n << bitsBig;
+    const min = encoding.signed ? -(1n << (bitsBig - 1n)) : 0n;
+    const max = encoding.signed ? (1n << (bitsBig - 1n)) - 1n : mod - 1n;
+
+    if (val >= min && val <= max) {
+      return val;
+    }
+    if (mode === 'FAIL') {
+      return null;
+    }
+    if (mode === 'SAT') {
+      return val < min ? min : max;
+    }
+
+    // WRAP mode
+    let wrapped = val & (mod - 1n);
+    if (encoding.signed && (wrapped & (1n << (bitsBig - 1n))) !== 0n) {
+      wrapped -= mod;
+    }
+    return wrapped;
+  }
 }
+
+export type BitfieldOverflowMode = 'WRAP' | 'SAT' | 'FAIL';
+
+export interface BitfieldEncoding {
+  signed: boolean;
+  bits: number;
+}
+
+export type BitfieldOp =
+  | { type: 'GET'; encoding: BitfieldEncoding; offset: number }
+  | { type: 'SET'; encoding: BitfieldEncoding; offset: number; value: bigint }
+  | { type: 'INCRBY'; encoding: BitfieldEncoding; offset: number; increment: bigint }
+  | { type: 'OVERFLOW'; mode: BitfieldOverflowMode };
