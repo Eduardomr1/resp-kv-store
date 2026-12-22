@@ -65,6 +65,7 @@ import {
   type SetOptions,
   type GetExOptions,
   type RestoreOptions,
+  type LPosOptions,
   type EngineOptions,
   type StorageStats,
   WrongTypeError,
@@ -1418,6 +1419,289 @@ export class StorageEngine {
       this.rpush(destination, popped);
     }
     return popped;
+  }
+
+  public lpos(
+    key: string,
+    element: Buffer | string,
+    options: LPosOptions = {}
+  ): number | number[] | null {
+    const rank = options.rank ?? 1;
+    const count = options.count;
+    const maxlen = options.maxlen ?? 0;
+
+    if (!Number.isInteger(rank) || rank === 0) {
+      throw new Error(
+        "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list"
+      );
+    }
+    if (count !== undefined && (!Number.isInteger(count) || count < 0)) {
+      throw new Error("ERR COUNT can't be negative");
+    }
+    if (!Number.isInteger(maxlen) || maxlen < 0) {
+      throw new Error("ERR MAXLEN can't be negative");
+    }
+
+    const hasCount = count !== undefined;
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return hasCount ? [] : null;
+    }
+    if (entry.data.type !== 'list') throw new WrongTypeError();
+    this.recordAccess(entry);
+
+    const list = entry.data.value as Buffer[];
+    const target = Buffer.isBuffer(element) ? element : Buffer.from(element, 'utf8');
+    const maxMatches = count === 0 ? Infinity : (count ?? 1);
+    const step = rank > 0 ? 1 : -1;
+    let index = rank > 0 ? 0 : list.length - 1;
+    let toSkip = Math.abs(rank) - 1;
+    let comparisons = 0;
+    const matches: number[] = [];
+
+    while (index >= 0 && index < list.length && (maxlen === 0 || comparisons < maxlen)) {
+      comparisons++;
+      if (list[index]!.equals(target)) {
+        if (toSkip > 0) {
+          toSkip--;
+        } else {
+          matches.push(index);
+          if (matches.length >= maxMatches) break;
+        }
+      }
+      index += step;
+    }
+
+    if (hasCount) return matches;
+    return matches.length > 0 ? matches[0]! : null;
+  }
+
+  public linsert(
+    key: string,
+    position: 'BEFORE' | 'AFTER',
+    pivot: Buffer | string,
+    element: Buffer | string
+  ): number {
+    if (position !== 'BEFORE' && position !== 'AFTER') {
+      throw new Error('ERR syntax error');
+    }
+
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      return 0;
+    }
+    if (entry.data.type !== 'list') throw new WrongTypeError();
+
+    const list = entry.data.value as Buffer[];
+    const pivotBuf = Buffer.isBuffer(pivot) ? pivot : Buffer.from(pivot, 'utf8');
+    let pivotIdx = -1;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!.equals(pivotBuf)) {
+        pivotIdx = i;
+        break;
+      }
+    }
+    if (pivotIdx === -1) {
+      this.recordAccess(entry);
+      return -1;
+    }
+
+    const elemBuf = Buffer.isBuffer(element) ? element : Buffer.from(element, 'utf8');
+    const memDelta = elemBuf.length + 16;
+    const insertIdx = position === 'BEFORE' ? pivotIdx : pivotIdx + 1;
+    list.splice(insertIdx, 0, elemBuf);
+    this.recordAccess(entry);
+    this.statsCounters.memoryEstimateBytes += memDelta;
+    try {
+      this.memoryGovernor.evictIfNeeded();
+    } catch (err) {
+      list.splice(insertIdx, 1);
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes - memDelta
+      );
+      throw err;
+    }
+
+    if (this.store.has(key)) {
+      entry.updatedAt = Date.now();
+    }
+
+    this.logAOF(['LINSERT', key, position, pivotBuf, elemBuf]);
+    this.emitKeyspace('list', 'linsert', key);
+    return list.length;
+  }
+
+  public lpushx(key: string, ...values: (Buffer | string)[]): number {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      return 0;
+    }
+    if (entry.data.type !== 'list') throw new WrongTypeError();
+
+    const list = entry.data.value as Buffer[];
+    if (values.length === 0) {
+      this.recordAccess(entry);
+      return list.length;
+    }
+
+    const bufs = values.map((v) => (Buffer.isBuffer(v) ? v : Buffer.from(v, 'utf8')));
+    let memDelta = 0;
+    for (const buf of bufs) {
+      list.unshift(buf);
+      memDelta += buf.length + 16;
+    }
+
+    this.recordAccess(entry);
+    this.statsCounters.memoryEstimateBytes += memDelta;
+    try {
+      this.memoryGovernor.evictIfNeeded();
+    } catch (err) {
+      list.splice(0, bufs.length);
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes - memDelta
+      );
+      throw err;
+    }
+
+    if (this.store.has(key)) {
+      entry.updatedAt = Date.now();
+    }
+
+    this.logAOF(['LPUSHX', key, ...bufs]);
+    this.emitKeyspace('list', 'lpush', key);
+    return list.length;
+  }
+
+  public rpushx(key: string, ...values: (Buffer | string)[]): number {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      return 0;
+    }
+    if (entry.data.type !== 'list') throw new WrongTypeError();
+
+    const list = entry.data.value as Buffer[];
+    if (values.length === 0) {
+      this.recordAccess(entry);
+      return list.length;
+    }
+
+    const bufs = values.map((v) => (Buffer.isBuffer(v) ? v : Buffer.from(v, 'utf8')));
+    const prevLen = list.length;
+    let memDelta = 0;
+    for (const buf of bufs) {
+      list.push(buf);
+      memDelta += buf.length + 16;
+    }
+
+    this.recordAccess(entry);
+    this.statsCounters.memoryEstimateBytes += memDelta;
+    try {
+      this.memoryGovernor.evictIfNeeded();
+    } catch (err) {
+      list.length = prevLen;
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes - memDelta
+      );
+      throw err;
+    }
+
+    if (this.store.has(key)) {
+      entry.updatedAt = Date.now();
+    }
+
+    this.logAOF(['RPUSHX', key, ...bufs]);
+    this.emitKeyspace('list', 'rpush', key);
+    return list.length;
+  }
+
+  public lrem(key: string, count: number, element: Buffer | string): number {
+    if (!Number.isInteger(count)) {
+      throw new Error('ERR value is not an integer or out of range');
+    }
+
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      return 0;
+    }
+    if (entry.data.type !== 'list') throw new WrongTypeError();
+
+    const list = entry.data.value as Buffer[];
+    const target = Buffer.isBuffer(element) ? element : Buffer.from(element, 'utf8');
+    let removed = 0;
+    let reclaimed = 0;
+
+    if (count === 0) {
+      const kept: Buffer[] = [];
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]!;
+        if (item.equals(target)) {
+          removed++;
+          reclaimed += item.length + 16;
+        } else {
+          kept.push(item);
+        }
+      }
+      if (removed > 0) {
+        entry.data.value = kept;
+      }
+    } else if (count > 0) {
+      const kept: Buffer[] = [];
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i]!;
+        if (removed < count && item.equals(target)) {
+          removed++;
+          reclaimed += item.length + 16;
+        } else {
+          kept.push(item);
+        }
+      }
+      if (removed > 0) {
+        entry.data.value = kept;
+      }
+    } else {
+      const limit = Math.abs(count);
+      const keptReversed: Buffer[] = [];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const item = list[i]!;
+        if (removed < limit && item.equals(target)) {
+          removed++;
+          reclaimed += item.length + 16;
+        } else {
+          keptReversed.push(item);
+        }
+      }
+      if (removed > 0) {
+        keptReversed.reverse();
+        entry.data.value = keptReversed;
+      }
+    }
+
+    if (removed === 0) {
+      this.recordAccess(entry);
+      return 0;
+    }
+
+    this.statsCounters.memoryEstimateBytes = Math.max(
+      0,
+      this.statsCounters.memoryEstimateBytes - reclaimed
+    );
+    entry.updatedAt = Date.now();
+
+    const emptied = (entry.data.value as Buffer[]).length === 0;
+    if (emptied) {
+      this.deleteInternal(key, true);
+    }
+
+    this.logAOF(['LREM', key, count.toString(), target]);
+    this.emitKeyspace('list', 'lrem', key);
+    if (emptied) {
+      this.emitKeyspace('generic', 'del', key);
+    }
+    return removed;
   }
 
   // ==========================================

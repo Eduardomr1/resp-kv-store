@@ -153,6 +153,12 @@ export interface RestoreOptions {
   absttl?: boolean;  // Interpret TTL as absolute Unix timestamp in milliseconds
 }
 
+export interface LPosOptions {
+  rank?: number;   // 1-based match rank (positive: head->tail, negative: tail->head; cannot be 0)
+  count?: number;  // Number of matches to return (0 = all matches; undefined = single index or null)
+  maxlen?: number; // Max elements to compare (0 = unlimited)
+}
+
 export type FsyncPolicy = 'always' | 'everysec' | 'no';
 
 export interface EngineOptions {
