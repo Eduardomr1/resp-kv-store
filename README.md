@@ -337,6 +337,19 @@ Engineered with **Systems & Backend Core Engineering** standards: full binary sa
   - `VGETATTR key element` / `VSETATTR key element json`: Retrieves, sets, or clears (`""`) per-element JSON metadata.
   - `VINFO key`: Returns `quant-type`, `vector-dim`, `size`, `metric`, `reduce-dim`, `attributes-count`, and `memory-usage`.
 
+### 27. ACL Role-Based Security & Client Connection Tracking
+- **Zero-Regression `default` Compatibility**: The built-in `default` user starts enabled with `nopass ~* &* +@all`, allowing unauthenticated connections and legacy clients to operate seamlessly until restricted (`ACL SETUSER default off` or `resetpass >secret`).
+- **Timing-Safe Credentials & Pre-Dispatch Enforcement (`src/security/acl.ts`)**:
+  - SHA-256 password digests verified via `crypto.timingSafeEqual` (`>pass`, `<pass`, `#<sha256>`, `!<sha256>`, `nopass`, `resetpass`), with full password redaction in `ACL LIST`, `ACL GETUSER`, and `SLOWLOG`.
+  - Left-to-right `+/-` command and subcommand (`cmd|sub`) rule precedence across 26 command categories (`@read`, `@write`, `@admin`, `@dangerous`, `@pubsub`, `@stream`, `@json`, `@vectorset`, `@timeseries`, `@bloom`, `@tdigest`, `@scripting`, `@fast`, `@slow`, `@blocking`, `@connection`, `@transaction`, `@keyspace`, and core type categories).
+  - Glob pattern enforcement for read/write keys (`~prefix*`, `%R~`, `%W~`, `allkeys`, `resetkeys`) and Pub/Sub channels (`&ch*`, `allchannels`, `resetchannels`) with exact `-NOPERM` diagnostics and `NOAUTH` pre-auth gating.
+- **Supported ACL & Auth Commands**:
+  - `AUTH [username] password`: Authenticates the connection (defaults to `default` when single argument is supplied; returns `-WRONGPASS` on mismatch or disabled user).
+  - `ACL SETUSER username [rule ...]` / `ACL GETUSER username` / `ACL LIST` / `ACL USERS` / `ACL DELUSER username [...]` / `ACL CAT [category]` / `ACL WHOAMI`.
+- **Client Connection Tracking (`CLIENT *`)**:
+  - Per-socket `ClientSession` registry tracking monotonic connection `id`, `name`, `user`, `addr`, `age`, `idle`, `flags`, Pub/Sub/MULTI counts, and last `cmd`.
+  - Supported commands: `CLIENT ID`, `CLIENT SETNAME name` (empty string clears), `CLIENT GETNAME`, and `CLIENT LIST [TYPE normal|pubsub] [ID id ...]`.
+
 ---
 
 ## 🚀 Quick Start
@@ -497,6 +510,18 @@ redis-cli -p 6379 VINFO catalog
 redis-cli -p 6379 DUMP trending_endpoints
 redis-cli -p 6379 RESTORE trending_endpoints_backup 60000 "<binary-payload>" REPLACE
 
+# ACL Security, AUTH & Client Connection Tracking
+redis-cli -p 6379 ACL SETUSER reader on '>s3cr3t' '~app:*' '&events:*' -@all +@read +@pubsub +ping
+# Output: OK
+redis-cli -p 6379 AUTH reader s3cr3t
+# Output: OK
+redis-cli -p 6379 ACL WHOAMI
+# Output: "reader"
+redis-cli -p 6379 CLIENT SETNAME analytics-worker
+# Output: OK
+redis-cli -p 6379 CLIENT LIST
+# Output: id=1 addr=127.0.0.1:... name=analytics-worker age=0 idle=0 flags=N db=0 sub=0 psub=0 multi=-1 cmd=client user=reader
+
 redis-cli -p 6379 SAVE
 redis-cli -p 6379 INFO
 ```
@@ -505,7 +530,7 @@ redis-cli -p 6379 INFO
 
 ## 🧪 Unit & Integration Tests
 
-The project includes 30 test files (49 suites) with **238 automated tests** covering every subsystem:
+The project includes 32 test files (56 suites) with **256 automated tests** covering every subsystem:
 
 ```bash
 npm test
@@ -541,8 +566,9 @@ npm test
 27. `tests/keyspace.test.ts`: Keyspace Event Notifications (`notify-keyspace-events`): flag parser/normalizer (`K`, `E`, `g`, `$`, `l`, `s`, `h`, `z`, `x`, `e`, `m`, `A`), category filtering in `KeyspaceNotifier`, `StorageEngine` emission (strings, collections, Streams, JSON, passive/active TTL `expired`, `evicted`), AOF replay exclusion, and end-to-end TCP tests with `CONFIG GET`/`CONFIG SET` and `PSUBSCRIBE`.
 28. `tests/vectorset.test.ts`: Vector Similarity Sets (`vectorset` / `vecset-rl`): Cosine/L2/Dot metrics, `NOQUANT`/`Q8`/`BIN` quantization, `REDUCE` projection, dimensionality invariants, JSON attributes and compiled `FILTER` predicates, `VSET` binary codec, `StorageEngine` lifecycle with `OOMError` rollback and keyspace events, RDB/`DUMP`/`RESTORE`/AOF persistence, and full `V*` suite over live TCP.
 29. `tests/bitfield.test.ts`: `BITFIELD` and `BITFIELD_RO` bit-level integer fields (`i1`–`i64`, `u1`–`u63`, `#index` offsets, `WRAP`/`SAT`/`FAIL` overflow modes), TTL preservation, `OOMError` rollback, AOF/RDB/`DUMP`/`RESTORE` persistence, OCC `WATCH`, and live TCP integration.
+30. `tests/acl.test.ts`: ACL Role-Based Security (`AclManager` rule parsing, timing-safe SHA-256 hashing, command categories, `+/-` precedence, `~`/`%R~`/`%W~`/`&` globs, `-NOPERM` diagnostics, `AUTH`, `ACL *`, `CLIENT *` tracking, `SLOWLOG` redaction, and `default` user toggle/restore compatibility).
 
-**Test execution result**: `245 pass, 0 fail (100% passing)`.
+**Test execution result**: `256 pass, 0 fail (100% passing)`.
 
 ---
 
@@ -595,6 +621,8 @@ resp-kv-store/
 │   │   ├── parser.ts
 │   │   ├── serializer.ts
 │   │   └── types.ts
+│   ├── security/                # ACL role-based access control and ClientSession registry
+│   │   └── acl.ts
 │   ├── storage/                 # In-memory engine, SkipList, AOF and RDB persistence
 │   │   ├── aof.ts
 │   │   ├── bitmap.ts            # Bitwise operations, popcount, bitfields, and boolean ops
@@ -619,7 +647,7 @@ resp-kv-store/
 │   └── transactions/            # MULTI/EXEC transaction engine and optimistic WATCH locking
 │       ├── manager.ts
 │       └── types.ts
-├── tests/                       # 30 unit and integration test files (238 tests)
+├── tests/                       # 32 unit and integration test files (256 tests)
 ├── package.json
 └── tsconfig.json
 ```
