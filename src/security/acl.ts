@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { globToRegex } from '../pubsub/hub.ts';
+import type { RESPValue } from '../resp/types.ts';
 
 /**
  * Key access mode required by a command for ACL key-pattern enforcement.
@@ -244,6 +245,8 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
   bitpos: ['read', 'slow', 'bitmap'],
   setbit: ['write', 'slow', 'bitmap'],
   bitop: ['write', 'slow', 'bitmap'],
+  bitfield: ['write', 'slow', 'bitmap'],
+  bitfield_ro: ['read', 'fast', 'bitmap'],
 
   // HyperLogLog
   pfcount: ['read', 'slow', 'hyperloglog'],
@@ -1225,4 +1228,301 @@ export class ClientRegistry<TSocket = unknown> {
     if (rows.length === 0) return '';
     return rows.map((r) => formatClientListLine(r.session, r.meta)).join('\n') + '\n';
   }
+}
+
+/**
+ * Extracted ACL check targets for a parsed RESP command.
+ */
+export interface CommandResourceAccess {
+  subcommand?: string;
+  keys: AclKeyAccess[];
+  channels: AclChannelAccess[];
+}
+
+function readRespToken(arg: RESPValue | string | Buffer | undefined): string {
+  if (arg === undefined) return '';
+  if (typeof arg === 'string') return arg;
+  if (Buffer.isBuffer(arg)) return arg.toString('utf8');
+  if (arg.type === 'bulk_string') return arg.value.toString('utf8');
+  if (arg.type === 'simple_string') return arg.value;
+  if (arg.type === 'integer') return arg.value.toString();
+  return '';
+}
+
+const SINGLE_KEY_READ_COMMANDS = new Set([
+  'TYPE', 'GET', 'STRLEN',
+  'GETBIT', 'BITCOUNT', 'BITPOS', 'BITFIELD_RO',
+  'HGET', 'HMGET', 'HEXISTS', 'HGETALL', 'HKEYS', 'HVALS', 'HLEN', 'HSTRLEN', 'HRANDFIELD', 'HSCAN',
+  'LRANGE', 'LLEN', 'LINDEX',
+  'SMEMBERS', 'SISMEMBER', 'SCARD', 'SMISMEMBER', 'SRANDMEMBER', 'SSCAN',
+  'ZSCORE', 'ZRANGE', 'ZCARD', 'ZRANK', 'ZREVRANK', 'ZREVRANGE', 'ZRANGEBYSCORE', 'ZREVRANGEBYSCORE', 'ZCOUNT', 'ZSCAN',
+  'GEOPOS', 'GEODIST', 'GEOSEARCH',
+  'BF.EXISTS', 'BF.MEXISTS', 'BF.INFO',
+  'CMS.QUERY', 'CMS.INFO',
+  'CF.EXISTS', 'CF.MEXISTS', 'CF.COUNT', 'CF.INFO',
+  'TOPK.QUERY', 'TOPK.COUNT', 'TOPK.LIST', 'TOPK.INFO',
+  'TDIGEST.QUANTILE', 'TDIGEST.CDF', 'TDIGEST.MIN', 'TDIGEST.MAX', 'TDIGEST.RANK', 'TDIGEST.REVRANK',
+  'TDIGEST.BYRANK', 'TDIGEST.BYREVRANK', 'TDIGEST.TRIMMED_MEAN', 'TDIGEST.INFO',
+  'TS.GET', 'TS.RANGE', 'TS.REVRANGE', 'TS.INFO',
+  'JSON.GET', 'JSON.TYPE', 'JSON.STRLEN', 'JSON.ARRLEN', 'JSON.ARRINDEX', 'JSON.OBJKEYS', 'JSON.OBJLEN',
+  'VSIM', 'VCARD', 'VDIM', 'VEMB', 'VGETATTR', 'VINFO',
+  'TTL', 'PTTL', 'EXPIRETIME', 'PEXPIRETIME', 'DUMP',
+  'XRANGE', 'XREVRANGE', 'XLEN',
+]);
+
+const SINGLE_KEY_WRITE_COMMANDS = new Set([
+  'HSET', 'HSETNX', 'HDEL',
+  'LPUSH', 'RPUSH', 'LSET', 'LTRIM',
+  'SADD', 'SREM',
+  'ZADD', 'ZREM',
+  'GEOADD',
+  'BF.RESERVE', 'BF.ADD', 'BF.MADD',
+  'CMS.INITBYDIM', 'CMS.INITBYPROB', 'CMS.INCRBY',
+  'CF.RESERVE', 'CF.ADD', 'CF.ADDNX', 'CF.INSERT', 'CF.DEL',
+  'TOPK.RESERVE', 'TOPK.ADD', 'TOPK.INCRBY',
+  'TDIGEST.CREATE', 'TDIGEST.ADD', 'TDIGEST.RESET',
+  'TS.CREATE', 'TS.ADD', 'TS.INCRBY', 'TS.DECRBY',
+  'JSON.SET', 'JSON.DEL', 'JSON.FORGET', 'JSON.CLEAR',
+  'VADD', 'VREM', 'VSETATTR',
+  'EXPIRE', 'PEXPIRE', 'EXPIREAT', 'PEXPIREAT', 'PERSIST', 'RESTORE',
+  'XADD', 'SETBIT', 'PFADD',
+]);
+
+const SINGLE_KEY_READWRITE_COMMANDS = new Set([
+  'INCR', 'INCRBY', 'DECR', 'DECRBY', 'APPEND', 'GETDEL', 'GETEX',
+  'HINCRBY',
+  'LPOP', 'RPOP',
+  'SPOP',
+  'ZINCRBY', 'ZPOPMIN', 'ZPOPMAX',
+  'JSON.NUMINCRBY', 'JSON.NUMMULTBY', 'JSON.TOGGLE', 'JSON.STRAPPEND',
+  'JSON.ARRAPPEND', 'JSON.ARRINSERT', 'JSON.ARRPOP', 'JSON.ARRTRIM',
+]);
+
+const MULTI_KEY_READ_COMMANDS = new Set([
+  'EXISTS', 'WATCH', 'MGET', 'PFCOUNT', 'SUNION', 'SINTER', 'SDIFF',
+]);
+
+/**
+ * Extracts subcommand name, key accesses (with R/W mode), and Pub/Sub channels
+ * from a parsed RESP command without decoding large value payloads.
+ */
+export function extractCommandResources(
+  commandName: string,
+  args: readonly (RESPValue | string | Buffer)[]
+): CommandResourceAccess {
+  const cmd = commandName.toUpperCase();
+  const keys: AclKeyAccess[] = [];
+  const channels: AclChannelAccess[] = [];
+  let subcommand: string | undefined;
+
+  if (PARENT_SUBCOMMANDS_MAP.has(cmd.toLowerCase()) && args.length >= 2) {
+    subcommand = readRespToken(args[1]).toUpperCase();
+    if ((cmd === 'MEMORY' && subcommand === 'USAGE') || (cmd === 'OBJECT' && subcommand === 'ENCODING')) {
+      if (args.length >= 3) {
+        keys.push({ key: readRespToken(args[2]), mode: 'read' });
+      }
+    }
+    return { subcommand, keys, channels };
+  }
+
+  if (SINGLE_KEY_READ_COMMANDS.has(cmd)) {
+    if (args.length >= 2) keys.push({ key: readRespToken(args[1]), mode: 'read' });
+    return { keys, channels };
+  }
+
+  if (SINGLE_KEY_WRITE_COMMANDS.has(cmd)) {
+    if (args.length >= 2) keys.push({ key: readRespToken(args[1]), mode: 'write' });
+    return { keys, channels };
+  }
+
+  if (SINGLE_KEY_READWRITE_COMMANDS.has(cmd)) {
+    if (args.length >= 2) keys.push({ key: readRespToken(args[1]), mode: 'readwrite' });
+    return { keys, channels };
+  }
+
+  if (MULTI_KEY_READ_COMMANDS.has(cmd)) {
+    for (let i = 1; i < args.length; i++) {
+      keys.push({ key: readRespToken(args[i]), mode: 'read' });
+    }
+    return { keys, channels };
+  }
+
+  switch (cmd) {
+    case 'SET': {
+      if (args.length >= 2) {
+        let hasGet = false;
+        for (let i = 3; i < args.length; i++) {
+          const opt = readRespToken(args[i]).toUpperCase();
+          if (opt === 'GET') {
+            hasGet = true;
+          } else if (opt === 'EX' || opt === 'PX' || opt === 'EXAT' || opt === 'PXAT') {
+            i++;
+          }
+        }
+        keys.push({ key: readRespToken(args[1]), mode: hasGet ? 'readwrite' : 'write' });
+      }
+      break;
+    }
+
+    case 'BITFIELD': {
+      if (args.length >= 2) {
+        let hasWrite = false;
+        for (let i = 2; i < args.length; ) {
+          const sub = readRespToken(args[i]).toUpperCase();
+          if (sub === 'SET' || sub === 'INCRBY') {
+            hasWrite = true;
+            i += 4;
+          } else if (sub === 'GET') {
+            i += 3;
+          } else if (sub === 'OVERFLOW') {
+            i += 2;
+          } else {
+            i++;
+          }
+        }
+        keys.push({ key: readRespToken(args[1]), mode: hasWrite ? 'readwrite' : 'read' });
+      }
+      break;
+    }
+
+    case 'DEL': {
+      for (let i = 1; i < args.length; i++) {
+        keys.push({ key: readRespToken(args[i]), mode: 'write' });
+      }
+      break;
+    }
+
+    case 'MSET':
+    case 'MSETNX': {
+      for (let i = 1; i < args.length; i += 2) {
+        keys.push({ key: readRespToken(args[i]), mode: 'write' });
+      }
+      break;
+    }
+
+    case 'BLPOP':
+    case 'BRPOP': {
+      if (args.length >= 3) {
+        for (let i = 1; i < args.length - 1; i++) {
+          keys.push({ key: readRespToken(args[i]), mode: 'readwrite' });
+        }
+      }
+      break;
+    }
+
+    case 'LMOVE':
+    case 'SMOVE': {
+      if (args.length >= 2) keys.push({ key: readRespToken(args[1]), mode: 'readwrite' });
+      if (args.length >= 3) keys.push({ key: readRespToken(args[2]), mode: 'write' });
+      break;
+    }
+
+    case 'SUNIONSTORE':
+    case 'SINTERSTORE':
+    case 'SDIFFSTORE':
+    case 'PFMERGE': {
+      if (args.length >= 2) keys.push({ key: readRespToken(args[1]), mode: 'write' });
+      for (let i = 2; i < args.length; i++) {
+        keys.push({ key: readRespToken(args[i]), mode: 'read' });
+      }
+      break;
+    }
+
+    case 'BITOP': {
+      if (args.length >= 3) keys.push({ key: readRespToken(args[2]), mode: 'write' });
+      for (let i = 3; i < args.length; i++) {
+        keys.push({ key: readRespToken(args[i]), mode: 'read' });
+      }
+      break;
+    }
+
+    case 'ZMPOP': {
+      if (args.length >= 3) {
+        const numKeys = Number(readRespToken(args[1]));
+        if (Number.isInteger(numKeys) && numKeys > 0) {
+          const limit = Math.min(args.length, 2 + numKeys);
+          for (let i = 2; i < limit; i++) {
+            keys.push({ key: readRespToken(args[i]), mode: 'readwrite' });
+          }
+        }
+      }
+      break;
+    }
+
+    case 'CMS.MERGE':
+    case 'TDIGEST.MERGE': {
+      if (args.length >= 2) keys.push({ key: readRespToken(args[1]), mode: 'write' });
+      if (args.length >= 3) {
+        const numKeys = Number(readRespToken(args[2]));
+        if (Number.isInteger(numKeys) && numKeys > 0) {
+          const limit = Math.min(args.length, 3 + numKeys);
+          for (let i = 3; i < limit; i++) {
+            keys.push({ key: readRespToken(args[i]), mode: 'read' });
+          }
+        }
+      }
+      break;
+    }
+
+    case 'TS.MADD': {
+      for (let i = 1; i + 2 < args.length; i += 3) {
+        keys.push({ key: readRespToken(args[i]), mode: 'write' });
+      }
+      break;
+    }
+
+    case 'JSON.MGET': {
+      if (args.length >= 3) {
+        for (let i = 1; i < args.length - 1; i++) {
+          keys.push({ key: readRespToken(args[i]), mode: 'read' });
+        }
+      }
+      break;
+    }
+
+    case 'XREAD': {
+      for (let i = 1; i < args.length; i++) {
+        const token = readRespToken(args[i]).toUpperCase();
+        if (token === 'COUNT' || token === 'BLOCK') {
+          i++;
+        } else if (token === 'STREAMS') {
+          const remaining = args.length - (i + 1);
+          if (remaining >= 2 && remaining % 2 === 0) {
+            const half = remaining / 2;
+            for (let k = 0; k < half; k++) {
+              keys.push({ key: readRespToken(args[i + 1 + k]), mode: 'read' });
+            }
+          }
+          break;
+        }
+      }
+      break;
+    }
+
+    case 'PUBLISH': {
+      if (args.length >= 2) {
+        channels.push({ channel: readRespToken(args[1]), isPattern: false });
+      }
+      break;
+    }
+
+    case 'SUBSCRIBE': {
+      for (let i = 1; i < args.length; i++) {
+        channels.push({ channel: readRespToken(args[i]), isPattern: false });
+      }
+      break;
+    }
+
+    case 'PSUBSCRIBE': {
+      for (let i = 1; i < args.length; i++) {
+        channels.push({ channel: readRespToken(args[i]), isPattern: true });
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  return { subcommand, keys, channels };
 }

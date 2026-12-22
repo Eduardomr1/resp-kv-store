@@ -37,7 +37,7 @@ import { KeyspaceNotifier, parseKeyspaceFlags } from './pubsub/keyspace.ts';
 import { TransactionManager, TransactionSession } from './transactions/manager.ts';
 import { BlockingManager } from './blocking/manager.ts';
 import { SlowlogManager } from './telemetry/slowlog.ts';
-import { AclManager, ClientRegistry, type ClientSession } from './security/acl.ts';
+import { AclManager, ClientRegistry, extractCommandResources, type ClientSession } from './security/acl.ts';
 
 export interface ServerOptions {
   port?: number;
@@ -193,9 +193,30 @@ export class TCPServer {
             const firstCmd = (cmd.value[0] as any).value?.toString('utf8').toUpperCase();
             if (firstCmd !== 'SLOWLOG') {
               const cs = this.clientRegistry.get(socket);
+              let recordedArgs = cmd.value.map((v: any) => v.value);
+              if (firstCmd === 'AUTH') {
+                recordedArgs =
+                  recordedArgs.length >= 3
+                    ? [recordedArgs[0], recordedArgs[1], Buffer.from('(redacted)')]
+                    : [recordedArgs[0], Buffer.from('(redacted)')];
+              } else if (firstCmd === 'ACL' && recordedArgs.length >= 3) {
+                const aclSub = Buffer.isBuffer(recordedArgs[1])
+                  ? recordedArgs[1].toString('utf8').toUpperCase()
+                  : '';
+                if (aclSub === 'SETUSER') {
+                  recordedArgs = recordedArgs.map((arg: any, idx: number) => {
+                    if (idx < 3 || !Buffer.isBuffer(arg)) return arg;
+                    const s = arg.toString('utf8');
+                    if (s.startsWith('>') || s.startsWith('<') || s.startsWith('#') || s.startsWith('!')) {
+                      return Buffer.from('(redacted)');
+                    }
+                    return arg;
+                  });
+                }
+              }
               this.slowlog.record(
                 durationUs,
-                cmd.value.map((v: any) => v.value),
+                recordedArgs,
                 socket.remoteAddress ? `${socket.remoteAddress}:${socket.remotePort}` : '',
                 cs?.name ?? ''
               );
@@ -605,11 +626,29 @@ export class TCPServer {
 
     const commandName = first.value.toString('utf8').toUpperCase();
     const session = this.socketSessions.get(socket) ?? this.transactions.createSession();
-    this.getOrCreateClientSession(socket);
+    const clientSession = this.getOrCreateClientSession(socket);
     this.clientRegistry.touch(socket, commandName);
 
     if (commandName === 'REPLCONF' || commandName === 'PSYNC') {
       return this.replication.handleCommand(value, socket);
+    }
+
+    // 0. Authentication & Pre-dispatch ACL Enforcement
+    if (commandName !== 'AUTH' && commandName !== 'QUIT') {
+      if (!clientSession.authenticated) {
+        return RESPSerializer.encodeError('NOAUTH Authentication required.', 'NOAUTH');
+      }
+      const access = extractCommandResources(commandName, args);
+      const aclCheck = this.acl.checkPermission(
+        clientSession.user,
+        commandName,
+        access.subcommand,
+        access.keys,
+        access.channels
+      );
+      if (!aclCheck.allowed) {
+        return RESPSerializer.encodeError(aclCheck.error, 'NOPERM');
+      }
     }
 
     // 1. PubSub context mode filter
@@ -647,6 +686,23 @@ export class TCPServer {
         commandName,
         args.map((a: any) => a.value),
         () => {
+          if (commandName !== 'AUTH' && commandName !== 'QUIT') {
+            if (!clientSession.authenticated) {
+              return RESPSerializer.encodeError('NOAUTH Authentication required.', 'NOAUTH');
+            }
+            const access = extractCommandResources(commandName, args);
+            const aclCheck = this.acl.checkPermission(
+              clientSession.user,
+              commandName,
+              access.subcommand,
+              access.keys,
+              access.channels
+            );
+            if (!aclCheck.allowed) {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError(aclCheck.error, 'NOPERM');
+            }
+          }
           this.lastCommandMutated = TCPServer.WRITE_COMMANDS.has(commandName);
           this.lastMutatedKeys = null;
           const res = this.dispatchCommand(commandName, args, socket, session) ?? RESP_CONSTANTS.OK;
@@ -4915,6 +4971,120 @@ export class TCPServer {
 
         case 'COMMAND': {
           return RESPSerializer.encodeArray([]);
+        }
+
+        case 'AUTH': {
+          this.lastCommandMutated = false;
+          if (args.length !== 2 && args.length !== 3) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'auth' command");
+          }
+          const username = args.length === 3 ? TCPServer.argToString(args[1]) : 'default';
+          const password = args.length === 3 ? TCPServer.argToString(args[2]) : TCPServer.argToString(args[1]);
+          if (!this.acl.authenticate(username, password)) {
+            return RESPSerializer.encodeError(
+              'WRONGPASS invalid username-password pair or user is disabled.',
+              'WRONGPASS'
+            );
+          }
+          const clientSession = this.getOrCreateClientSession(socket);
+          clientSession.user = username;
+          clientSession.authenticated = true;
+          return RESP_CONSTANTS.OK;
+        }
+
+        case 'ACL': {
+          this.lastCommandMutated = false;
+          if (args.length < 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'acl' command");
+          }
+          const sub = TCPServer.argToString(args[1]).toUpperCase();
+          const clientSession = this.getOrCreateClientSession(socket);
+
+          if (sub === 'WHOAMI') {
+            if (args.length !== 2) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'acl|whoami' command");
+            }
+            return RESPSerializer.encodeBulkString(clientSession.user);
+          }
+
+          if (sub === 'USERS') {
+            if (args.length !== 2) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'acl|users' command");
+            }
+            return RESPSerializer.encodeArray(this.acl.listUsernames());
+          }
+
+          if (sub === 'LIST') {
+            if (args.length !== 2) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'acl|list' command");
+            }
+            return RESPSerializer.encodeArray(this.acl.listUsers());
+          }
+
+          if (sub === 'GETUSER') {
+            if (args.length !== 3) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'acl|getuser' command");
+            }
+            const username = TCPServer.argToString(args[2]);
+            const info = this.acl.getUserInfo(username);
+            if (!info) return RESP_CONSTANTS.NULL_BULK;
+            return RESPSerializer.encodeArray([
+              'flags',
+              info.flags,
+              'passwords',
+              info.passwords,
+              'commands',
+              info.commands,
+              'keys',
+              info.keys,
+              'channels',
+              info.channels,
+            ]);
+          }
+
+          if (sub === 'SETUSER') {
+            if (args.length < 3) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'acl|setuser' command");
+            }
+            const username = TCPServer.argToString(args[2]);
+            const rules = args.slice(3).map((a) => TCPServer.argToString(a));
+            try {
+              this.acl.setUser(username, ...rules);
+              return RESP_CONSTANTS.OK;
+            } catch (err: any) {
+              return RESPSerializer.encodeError(err.message);
+            }
+          }
+
+          if (sub === 'DELUSER') {
+            if (args.length < 3) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'acl|deluser' command");
+            }
+            const usernames = args.slice(2).map((a) => TCPServer.argToString(a));
+            try {
+              const deleted = this.acl.deleteUser(usernames, clientSession.user);
+              return RESPSerializer.encodeInteger(deleted);
+            } catch (err: any) {
+              return RESPSerializer.encodeError(err.message);
+            }
+          }
+
+          if (sub === 'CAT') {
+            if (args.length === 2) {
+              return RESPSerializer.encodeArray(this.acl.getCategories());
+            }
+            if (args.length === 3) {
+              const cat = TCPServer.argToString(args[2]);
+              const cmds = this.acl.getCategoryCommands(cat);
+              if (!cmds) {
+                return RESPSerializer.encodeError(`ERR Unknown category '${cat}'`);
+              }
+              return RESPSerializer.encodeArray(cmds);
+            }
+            return RESPSerializer.encodeError("wrong number of arguments for 'acl|cat' command");
+          }
+
+          return RESPSerializer.encodeError(`ERR Unknown subcommand or wrong number of arguments for '${sub}'`);
         }
 
         case 'CLIENT': {
