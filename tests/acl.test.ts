@@ -741,3 +741,111 @@ describe('Server TCP ACL, AUTH & CLIENT Tracking Integration Suite', () => {
     }
   });
 });
+
+describe('Default User Compatibility & Toggle/Restore Suite', () => {
+  it('supports zero-auth default user across subsystems and cleanly toggles/restores default access', async () => {
+    const port = 16512;
+    const server = new TCPServer({ port, host: '127.0.0.1' });
+    await server.start();
+
+    const admin = await connectRespClient(port);
+
+    try {
+      // 1. Out-of-the-box unauthenticated compatibility across core & module commands
+      assert.equal(respToString(await admin.send(['ACL', 'WHOAMI'])), 'default');
+      assert.equal(respToString(await admin.send(['PING'])), 'PONG');
+      assert.equal(respToString(await admin.send(['SET', 'compat:k', 'v1'])), 'OK');
+      assert.equal(respToString(await admin.send(['GET', 'compat:k'])), 'v1');
+      assert.equal((await admin.send(['BITFIELD', 'compat:bf', 'SET', 'u8', '0', '42'])).type, 'array');
+      assert.equal((await admin.send(['BITFIELD_RO', 'compat:bf', 'GET', 'u8', '0'])).type, 'array');
+      assert.equal(respToString(await admin.send(['JSON.SET', 'compat:json', '$', '{"ok":true}'])), 'OK');
+      assert.equal((await admin.send(['VADD', 'compat:vec', 'VALUES', '2', '1', '0', 'e1'])).value, 1);
+      assert.ok(server.getClients().length >= 1);
+      assert.equal(server.getAcl().isDefaultAutoAuth(), true);
+
+      // 2. Provision backup admin, then toggle default user OFF
+      assert.equal(
+        respToString(await admin.send(['ACL', 'SETUSER', 'superadmin', 'on', '>adminpass', '~*', '&*', '+@all'])),
+        'OK'
+      );
+      assert.equal(respToString(await admin.send(['AUTH', 'superadmin', 'adminpass'])), 'OK');
+      assert.equal(respToString(await admin.send(['ACL', 'SETUSER', 'default', 'off'])), 'OK');
+      assert.equal(server.getAcl().isDefaultAutoAuth(), false);
+
+      const lockedOut = await connectRespClient(port);
+      try {
+        const noauthPing = await lockedOut.send(['PING']);
+        assert.equal(noauthPing.type, 'error');
+        assert.match(noauthPing.value, /^NOAUTH Authentication required/);
+
+        const noauthGet = await lockedOut.send(['GET', 'compat:k']);
+        assert.equal(noauthGet.type, 'error');
+        assert.match(noauthGet.value, /^NOAUTH Authentication required/);
+
+        const badDefAuth = await lockedOut.send(['AUTH', 'default', '']);
+        assert.equal(badDefAuth.type, 'error');
+        assert.match(badDefAuth.value, /^WRONGPASS/);
+
+        // Backup admin auth still works while default is off
+        assert.equal(respToString(await lockedOut.send(['AUTH', 'superadmin', 'adminpass'])), 'OK');
+        assert.equal(respToString(await lockedOut.send(['PING'])), 'PONG');
+      } finally {
+        lockedOut.close();
+      }
+
+      // 3. Restore default user ON with nopass ~* &* +@all -> new unauthenticated connections work
+      assert.equal(
+        respToString(await admin.send(['ACL', 'SETUSER', 'default', 'on', 'nopass', '~*', '&*', '+@all'])),
+        'OK'
+      );
+      assert.equal(server.getAcl().isDefaultAutoAuth(), true);
+
+      const restoredClient = await connectRespClient(port);
+      try {
+        assert.equal(respToString(await restoredClient.send(['PING'])), 'PONG');
+        assert.equal(respToString(await restoredClient.send(['ACL', 'WHOAMI'])), 'default');
+        assert.equal(respToString(await restoredClient.send(['GET', 'compat:k'])), 'v1');
+      } finally {
+        restoredClient.close();
+      }
+
+      // 4. Require password on default via resetpass >masterkey, verify single-arg AUTH, then restore nopass
+      assert.equal(
+        respToString(await admin.send(['ACL', 'SETUSER', 'default', 'resetpass', '>masterkey'])),
+        'OK'
+      );
+      assert.equal(server.getAcl().isDefaultAutoAuth(), false);
+
+      const passClient = await connectRespClient(port);
+      try {
+        const preAuth = await passClient.send(['PING']);
+        assert.equal(preAuth.type, 'error');
+        assert.match(preAuth.value, /^NOAUTH Authentication required/);
+
+        const wrongSingle = await passClient.send(['AUTH', 'wrong']);
+        assert.equal(wrongSingle.type, 'error');
+        assert.match(wrongSingle.value, /^WRONGPASS/);
+
+        assert.equal(respToString(await passClient.send(['AUTH', 'masterkey'])), 'OK');
+        assert.equal(respToString(await passClient.send(['ACL', 'WHOAMI'])), 'default');
+        assert.equal(respToString(await passClient.send(['PING'])), 'PONG');
+      } finally {
+        passClient.close();
+      }
+
+      assert.equal(respToString(await admin.send(['ACL', 'SETUSER', 'default', 'nopass'])), 'OK');
+      assert.equal(server.getAcl().isDefaultAutoAuth(), true);
+
+      const finalClient = await connectRespClient(port);
+      try {
+        assert.equal(respToString(await finalClient.send(['PING'])), 'PONG');
+        assert.equal(respToString(await finalClient.send(['ACL', 'WHOAMI'])), 'default');
+      } finally {
+        finalClient.close();
+      }
+    } finally {
+      admin.close();
+      await server.stop();
+    }
+  });
+});
