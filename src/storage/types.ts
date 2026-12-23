@@ -159,6 +159,15 @@ export interface LPosOptions {
   maxlen?: number; // Max elements to compare (0 = unlimited)
 }
 
+export type ZStoreAggregate = 'SUM' | 'MIN' | 'MAX';
+
+export interface ZStoreOptions {
+  weights?: number[];
+  aggregate?: ZStoreAggregate;
+}
+
+export type StreamTrimStrategy = 'MAXLEN' | 'MINID';
+
 export type FsyncPolicy = 'always' | 'everysec' | 'no';
 
 export interface EngineOptions {

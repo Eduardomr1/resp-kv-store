@@ -27,6 +27,31 @@ export interface ScoreRangeOptions {
   reverse?: boolean;
 }
 
+export interface LexBound {
+  kind: 'neg_inf' | 'pos_inf' | 'value';
+  value: string;
+  inclusive: boolean;
+}
+
+/**
+ * Parses a Redis lexicographical bound expression: "-", "+", "[val", or "(val".
+ */
+export function parseLexBound(raw: string): LexBound {
+  if (raw === '-') {
+    return { kind: 'neg_inf', value: '', inclusive: false };
+  }
+  if (raw === '+') {
+    return { kind: 'pos_inf', value: '', inclusive: false };
+  }
+  if (raw.startsWith('[')) {
+    return { kind: 'value', value: raw.slice(1), inclusive: true };
+  }
+  if (raw.startsWith('(')) {
+    return { kind: 'value', value: raw.slice(1), inclusive: false };
+  }
+  throw new Error('ERR min or max not valid string range item');
+}
+
 /**
  * Parses a Redis score bound expression such as "-inf", "+inf", "100", or "(100".
  */
@@ -98,6 +123,40 @@ export class SkipList {
 
   private static scoreLteMax(score: number, max: ScoreBound): boolean {
     return max.inclusive ? score <= max.value : score < max.value;
+  }
+
+  private static memberGteMin(member: string, min: LexBound): boolean {
+    if (min.kind === 'neg_inf') return true;
+    if (min.kind === 'pos_inf') return false;
+    return min.inclusive ? member >= min.value : member > min.value;
+  }
+
+  private static memberLteMax(member: string, max: LexBound): boolean {
+    if (max.kind === 'pos_inf') return true;
+    if (max.kind === 'neg_inf') return false;
+    return max.inclusive ? member <= max.value : member < max.value;
+  }
+
+  /**
+   * Unlinks a target node given its predecessor array `update` across all active levels,
+   * preserving order-statistic spans and shrinking empty top levels.
+   */
+  private unlinkNode(target: SkipListNode, update: SkipListNode[]): void {
+    for (let i = 0; i < this.level; i++) {
+      if (update[i].forward[i] === target) {
+        update[i].span[i] += target.span[i] - 1;
+        update[i].forward[i] = target.forward[i];
+      } else {
+        update[i].span[i] -= 1;
+      }
+    }
+
+    while (this.level > 1 && this.header.forward[this.level - 1] === null) {
+      this.header.span[this.level - 1] = 0;
+      this.level--;
+    }
+
+    this.length--;
   }
 
   /**
@@ -182,22 +241,7 @@ export class SkipList {
 
     const target = curr.forward[0];
     if (target !== null && target.score === score && target.member === member) {
-      for (let i = 0; i < this.level; i++) {
-        if (update[i].forward[i] === target) {
-          update[i].span[i] += target.span[i] - 1;
-          update[i].forward[i] = target.forward[i];
-        } else {
-          update[i].span[i] -= 1;
-        }
-      }
-
-      // Shrink levels if top levels became empty
-      while (this.level > 1 && this.header.forward[this.level - 1] === null) {
-        this.header.span[this.level - 1] = 0;
-        this.level--;
-      }
-
-      this.length--;
+      this.unlinkNode(target, update);
       return true;
     }
 
@@ -363,5 +407,175 @@ export class SkipList {
       curr = curr.forward[0];
     }
     return count;
+  }
+
+  /**
+   * Locates the first node whose member satisfies the lower LexBound in O(log N).
+   * Assumes all elements share the same score (standard Redis lex-range precondition).
+   */
+  private firstInLexRange(min: LexBound, max: LexBound): SkipListNode | null {
+    if (this.length === 0) return null;
+    if (min.kind === 'pos_inf' || max.kind === 'neg_inf') return null;
+    if (min.kind === 'value' && max.kind === 'value') {
+      if (min.value > max.value) return null;
+      if (min.value === max.value && (!min.inclusive || !max.inclusive)) return null;
+    }
+
+    let curr: SkipListNode = this.header;
+    for (let i = this.level - 1; i >= 0; i--) {
+      while (
+        curr.forward[i] !== null &&
+        !SkipList.memberGteMin(curr.forward[i]!.member, min)
+      ) {
+        curr = curr.forward[i]!;
+      }
+    }
+
+    const candidate = curr.forward[0];
+    if (candidate === null || !SkipList.memberLteMax(candidate.member, max)) {
+      return null;
+    }
+    return candidate;
+  }
+
+  /**
+   * Retrieves members in lexicographical range [min, max] with optional LIMIT offset/count.
+   */
+  public rangeByLex(
+    min: LexBound | string,
+    max: LexBound | string,
+    offset?: number,
+    count?: number
+  ): string[] {
+    const minBound = typeof min === 'string' ? parseLexBound(min) : min;
+    const maxBound = typeof max === 'string' ? parseLexBound(max) : max;
+
+    const skip = offset ?? 0;
+    if (skip < 0 || count === 0) return [];
+
+    let curr = this.firstInLexRange(minBound, maxBound);
+    if (curr === null) return [];
+
+    const result: string[] = [];
+    let skipped = 0;
+
+    while (curr !== null && SkipList.memberLteMax(curr.member, maxBound)) {
+      if (skipped < skip) {
+        skipped++;
+      } else {
+        result.push(curr.member);
+        if (count !== undefined && count > 0 && result.length >= count) {
+          break;
+        }
+      }
+      curr = curr.forward[0];
+    }
+
+    return result;
+  }
+
+  /**
+   * Counts members in lexicographical range [min, max] in O(log N + K).
+   */
+  public lexCount(min: LexBound | string, max: LexBound | string): number {
+    const minBound = typeof min === 'string' ? parseLexBound(min) : min;
+    const maxBound = typeof max === 'string' ? parseLexBound(max) : max;
+
+    let curr = this.firstInLexRange(minBound, maxBound);
+    let count = 0;
+    while (curr !== null && SkipList.memberLteMax(curr.member, maxBound)) {
+      count++;
+      curr = curr.forward[0];
+    }
+    return count;
+  }
+
+  /**
+   * Removes all elements in zero-based rank range [start, stop] (inclusive) in O(log N + K).
+   * Supports negative indices (e.g. -1 for the last element). Returns removed entries.
+   */
+  public removeRangeByRank(
+    start: number,
+    stop: number
+  ): Array<{ member: string; score: number }> {
+    if (this.length === 0) return [];
+
+    let startIdx = start < 0 ? this.length + start : start;
+    let stopIdx = stop < 0 ? this.length + stop : stop;
+
+    if (startIdx < 0) startIdx = 0;
+    if (stopIdx >= this.length) stopIdx = this.length - 1;
+    if (startIdx > stopIdx) return [];
+
+    const update: SkipListNode[] = new Array(SKIPLIST_MAXLEVEL);
+    let traversed = 0;
+    let curr: SkipListNode = this.header;
+    const startPos = startIdx + 1;
+    const stopPos = stopIdx + 1;
+
+    for (let i = this.level - 1; i >= 0; i--) {
+      while (curr.forward[i] !== null && traversed + curr.span[i] < startPos) {
+        traversed += curr.span[i];
+        curr = curr.forward[i]!;
+      }
+      update[i] = curr;
+    }
+
+    traversed++;
+    let node = curr.forward[0];
+    const removed: Array<{ member: string; score: number }> = [];
+
+    while (node !== null && traversed <= stopPos) {
+      const next = node.forward[0];
+      this.unlinkNode(node, update);
+      removed.push({ member: node.member, score: node.score });
+      node = next;
+      traversed++;
+    }
+
+    return removed;
+  }
+
+  /**
+   * Removes all elements whose scores satisfy [min, max] in O(log N + K).
+   * Supports -inf, +inf, and exclusive "(" bounds. Returns removed entries.
+   */
+  public removeRangeByScore(
+    min: ScoreBound | string,
+    max: ScoreBound | string
+  ): Array<{ member: string; score: number }> {
+    const minBound = typeof min === 'string' ? parseScoreBound(min) : min;
+    const maxBound = typeof max === 'string' ? parseScoreBound(max) : max;
+
+    if (this.length === 0) return [];
+    if (minBound.value > maxBound.value) return [];
+    if (minBound.value === maxBound.value && (!minBound.inclusive || !maxBound.inclusive)) {
+      return [];
+    }
+
+    const update: SkipListNode[] = new Array(SKIPLIST_MAXLEVEL);
+    let curr: SkipListNode = this.header;
+
+    for (let i = this.level - 1; i >= 0; i--) {
+      while (
+        curr.forward[i] !== null &&
+        !SkipList.scoreGteMin(curr.forward[i]!.score, minBound)
+      ) {
+        curr = curr.forward[i]!;
+      }
+      update[i] = curr;
+    }
+
+    let node = curr.forward[0];
+    const removed: Array<{ member: string; score: number }> = [];
+
+    while (node !== null && SkipList.scoreLteMax(node.score, maxBound)) {
+      const next = node.forward[0];
+      this.unlinkNode(node, update);
+      removed.push({ member: node.member, score: node.score });
+      node = next;
+    }
+
+    return removed;
   }
 }
