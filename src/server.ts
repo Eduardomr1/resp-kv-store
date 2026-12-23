@@ -386,6 +386,46 @@ export class TCPServer {
     return '';
   }
 
+  private static parseIntercardArgs(
+    args: any[],
+    cmdName: string,
+  ): { keys: string[]; limit: number } | string {
+    if (args.length < 3) {
+      return RESPSerializer.encodeError(`wrong number of arguments for '${cmdName}' command`);
+    }
+    const numkeys = TCPServer.parseStrictInt((args[1] as any).value.toString('utf8'));
+    if (numkeys === null) {
+      return RESPSerializer.encodeError('value is not an integer or out of range');
+    }
+    if (numkeys <= 0) {
+      return RESPSerializer.encodeError("numkeys can't be less than 1");
+    }
+    if (args.length < 2 + numkeys) {
+      return RESPSerializer.encodeError(`wrong number of arguments for '${cmdName}' command`);
+    }
+    const keys = args.slice(2, 2 + numkeys).map((a: any) => a.value.toString('utf8'));
+    let limit = 0;
+
+    if (args.length === 2 + numkeys) {
+      return { keys, limit };
+    }
+    if (
+      args.length === 4 + numkeys &&
+      (args[2 + numkeys] as any).value.toString('utf8').toUpperCase() === 'LIMIT'
+    ) {
+      const parsedLimit = TCPServer.parseStrictInt((args[3 + numkeys] as any).value.toString('utf8'));
+      if (parsedLimit === null) {
+        return RESPSerializer.encodeError('value is not an integer or out of range');
+      }
+      if (parsedLimit < 0) {
+        return RESPSerializer.encodeError("LIMIT can't be negative");
+      }
+      limit = parsedLimit;
+      return { keys, limit };
+    }
+    return RESPSerializer.encodeError('syntax error');
+  }
+
   private static parseStrictInt(raw: string): number | null {
     if (!/^[+-]?\d+$/.test(raw)) return null;
     const num = Number(raw);
@@ -1798,6 +1838,12 @@ export class TCPServer {
           return RESPSerializer.encodeArray(this.engine.smismember(key, members));
         }
 
+        case 'SINTERCARD': {
+          const parsed = TCPServer.parseIntercardArgs(args, 'sintercard');
+          if (typeof parsed === 'string') return parsed;
+          return RESPSerializer.encodeInteger(this.engine.sintercard(parsed.keys, parsed.limit));
+        }
+
         case 'SRANDMEMBER': {
           if (args.length < 2 || args.length > 3) {
             return RESPSerializer.encodeError("wrong number of arguments for 'srandmember' command");
@@ -1925,6 +1971,44 @@ export class TCPServer {
           const member = (args[2] as any).value.toString('utf8');
           const score = this.engine.zscore(key, member);
           return score === null ? RESP_CONSTANTS.NULL_BULK : RESPSerializer.encodeBulkString(score.toString());
+        }
+
+        case 'ZMSCORE': {
+          if (args.length < 3) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'zmscore' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const members = args.slice(2).map((a: any) => a.value.toString('utf8'));
+          return RESPSerializer.encodeArray(this.engine.zmscore(key, members));
+        }
+
+        case 'ZINTERCARD': {
+          const parsed = TCPServer.parseIntercardArgs(args, 'zintercard');
+          if (typeof parsed === 'string') return parsed;
+          return RESPSerializer.encodeInteger(this.engine.zintercard(parsed.keys, parsed.limit));
+        }
+
+        case 'ZRANDMEMBER': {
+          if (args.length < 2 || args.length > 4) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'zrandmember' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          if (args.length === 2) {
+            return RESPSerializer.encodeBulkString(this.engine.zrandmember(key) as string | null);
+          }
+          const count = TCPServer.parseStrictInt((args[2] as any).value.toString('utf8'));
+          if (count === null) {
+            return RESPSerializer.encodeError('value is not an integer or out of range');
+          }
+          let withScores = false;
+          if (args.length === 4) {
+            const flag = (args[3] as any).value.toString('utf8').toUpperCase();
+            if (flag !== 'WITHSCORES') {
+              return RESPSerializer.encodeError('syntax error');
+            }
+            withScores = true;
+          }
+          return RESPSerializer.encodeArray(this.engine.zrandmember(key, count, withScores) as string[]);
         }
 
         case 'ZRANGE': {

@@ -2147,6 +2147,35 @@ export class StorageEngine {
     return result;
   }
 
+  public sintercard(keys: string[], limit: number = 0): number {
+    if (keys.length === 0) return 0;
+    const sets = keys.map((k) => this.getValidatedSet(k));
+    for (const s of sets) {
+      if (!s || s.size === 0) return 0;
+    }
+
+    const nonNull = (sets as Set<string>[]).slice().sort((a, b) => a.size - b.size);
+    const smallest = nonNull[0];
+    let count = 0;
+
+    for (const candidate of smallest) {
+      let inAll = true;
+      for (let i = 1; i < nonNull.length; i++) {
+        if (!nonNull[i].has(candidate)) {
+          inAll = false;
+          break;
+        }
+      }
+      if (inAll) {
+        count++;
+        if (limit > 0 && count >= limit) {
+          return count;
+        }
+      }
+    }
+    return count;
+  }
+
   public sdiff(firstKey: string, ...otherKeys: string[]): string[] {
     const base = this.getValidatedSet(firstKey);
     const others = otherKeys.map((k) => this.getValidatedSet(k));
@@ -2261,6 +2290,124 @@ export class StorageEngine {
 
     const zsetData = entry.data as { type: 'zset'; value: SkipList; memberScores: Map<string, number> };
     return zsetData.memberScores.get(member) ?? null;
+  }
+
+  public zmscore(key: string, members: string[]): (string | null)[] {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return members.map(() => null);
+    }
+    if (entry.data.type !== 'zset') throw new WrongTypeError();
+    this.recordAccess(entry);
+
+    const zsetData = entry.data as { type: 'zset'; value: SkipList; memberScores: Map<string, number> };
+    return members.map((member) => {
+      const score = zsetData.memberScores.get(member);
+      return score === undefined ? null : score.toString();
+    });
+  }
+
+  public zintercard(keys: string[], limit: number = 0): number {
+    if (keys.length === 0) return 0;
+    const maps: Array<{ has(member: string): boolean; size: number; keys(): IterableIterator<string> }> = [];
+
+    for (const k of keys) {
+      const entry = this.store.get(k);
+      if (!entry || this.isExpired(k, entry)) {
+        this.emitKeyspace('missed', 'missed', k);
+        maps.push(new Set<string>());
+        continue;
+      }
+      if (entry.data.type === 'zset') {
+        this.recordAccess(entry);
+        const zsetData = entry.data as { type: 'zset'; value: SkipList; memberScores: Map<string, number> };
+        maps.push(zsetData.memberScores);
+      } else if (entry.data.type === 'set') {
+        this.recordAccess(entry);
+        maps.push(entry.data.value as Set<string>);
+      } else {
+        throw new WrongTypeError();
+      }
+    }
+
+    for (const m of maps) {
+      if (m.size === 0) return 0;
+    }
+
+    const sorted = maps.slice().sort((a, b) => a.size - b.size);
+    const smallest = sorted[0];
+    let count = 0;
+
+    for (const candidate of smallest.keys()) {
+      let inAll = true;
+      for (let i = 1; i < sorted.length; i++) {
+        if (!sorted[i].has(candidate)) {
+          inAll = false;
+          break;
+        }
+      }
+      if (inAll) {
+        count++;
+        if (limit > 0 && count >= limit) {
+          return count;
+        }
+      }
+    }
+    return count;
+  }
+
+  public zrandmember(
+    key: string,
+    count?: number,
+    withScores: boolean = false,
+  ): string | string[] | null {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return count === undefined ? null : [];
+    }
+    if (entry.data.type !== 'zset') throw new WrongTypeError();
+    this.recordAccess(entry);
+
+    const zsetData = entry.data as { type: 'zset'; value: SkipList; memberScores: Map<string, number> };
+    const items = Array.from(zsetData.memberScores.entries());
+    if (items.length === 0) {
+      return count === undefined ? null : [];
+    }
+
+    if (count === undefined) {
+      return items[Math.floor(Math.random() * items.length)][0];
+    }
+
+    if (count === 0) return [];
+
+    const appendItem = (out: string[], item: [string, number]): void => {
+      out.push(item[0]);
+      if (withScores) {
+        out.push(item[1].toString());
+      }
+    };
+
+    const result: string[] = [];
+    if (count > 0) {
+      const pool = [...items];
+      const limit = Math.min(count, pool.length);
+      for (let i = 0; i < limit; i++) {
+        const randIdx = i + Math.floor(Math.random() * (pool.length - i));
+        const tmp = pool[i];
+        pool[i] = pool[randIdx];
+        pool[randIdx] = tmp;
+        appendItem(result, pool[i]);
+      }
+      return result;
+    }
+
+    const total = Math.abs(count);
+    for (let i = 0; i < total; i++) {
+      appendItem(result, items[Math.floor(Math.random() * items.length)]);
+    }
+    return result;
   }
 
   public zrange(key: string, start: number, stop: number): string[] {

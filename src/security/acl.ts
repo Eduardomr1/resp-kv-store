@@ -305,6 +305,7 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
   sscan: ['read', 'slow', 'set'],
   sunion: ['read', 'slow', 'set'],
   sinter: ['read', 'slow', 'set'],
+  sintercard: ['read', 'slow', 'set'],
   sdiff: ['read', 'slow', 'set'],
   sadd: ['write', 'fast', 'set'],
   srem: ['write', 'fast', 'set'],
@@ -316,8 +317,11 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
 
   // Sorted Sets
   zscore: ['read', 'fast', 'sortedset'],
+  zmscore: ['read', 'fast', 'sortedset'],
   zrange: ['read', 'slow', 'sortedset'],
   zcard: ['read', 'fast', 'sortedset'],
+  zintercard: ['read', 'slow', 'sortedset'],
+  zrandmember: ['read', 'slow', 'sortedset'],
   zrank: ['read', 'fast', 'sortedset'],
   zrevrank: ['read', 'fast', 'sortedset'],
   zrevrange: ['read', 'slow', 'sortedset'],
