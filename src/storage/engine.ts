@@ -3127,6 +3127,56 @@ export class StorageEngine {
     } else if (cmd === 'DEL' && args.length >= 2) {
       const keys = args.slice(1).map((b) => b.toString('utf8'));
       this.del(...keys);
+    } else if (cmd === 'UNLINK' && args.length >= 2) {
+      const keys = args.slice(1).map((b) => b.toString('utf8'));
+      this.unlink(...keys);
+    } else if (cmd === 'RENAME' && args.length >= 3) {
+      const source = args[1].toString('utf8');
+      const destination = args[2].toString('utf8');
+      if (this.getEntry(source) !== undefined) {
+        this.rename(source, destination);
+      }
+    } else if (cmd === 'RENAMENX' && args.length >= 3) {
+      const source = args[1].toString('utf8');
+      const destination = args[2].toString('utf8');
+      if (this.getEntry(source) !== undefined) {
+        this.renamenx(source, destination);
+      }
+    } else if (cmd === 'COPY' && args.length >= 3) {
+      const source = args[1].toString('utf8');
+      const destination = args[2].toString('utf8');
+      let replace = false;
+      for (let i = 3; i < args.length; i++) {
+        if (args[i].toString('utf8').toUpperCase() === 'REPLACE') {
+          replace = true;
+        }
+      }
+      this.copy(source, destination, replace);
+    } else if (cmd === 'SETNX' && args.length >= 3) {
+      this.setnx(args[1].toString('utf8'), args[2]);
+    } else if (cmd === 'SETEX' && args.length >= 4) {
+      const seconds = Number(args[2].toString('utf8'));
+      if (Number.isInteger(seconds) && seconds > 0) {
+        this.setex(args[1].toString('utf8'), seconds, args[3]);
+      }
+    } else if (cmd === 'PSETEX' && args.length >= 4) {
+      const ms = Number(args[2].toString('utf8'));
+      if (Number.isInteger(ms) && ms > 0) {
+        this.psetex(args[1].toString('utf8'), ms, args[3]);
+      }
+    } else if (cmd === 'SETRANGE' && args.length >= 4) {
+      const offset = parseInt(args[2].toString('utf8'), 10);
+      if (Number.isInteger(offset) && offset >= 0) {
+        this.setrange(args[1].toString('utf8'), offset, args[3]);
+      }
+    } else if (cmd === 'INCRBYFLOAT' && args.length >= 3) {
+      this.incrbyfloat(args[1].toString('utf8'), args[2].toString('utf8'));
+    } else if (cmd === 'HINCRBYFLOAT' && args.length >= 4) {
+      this.hincrbyfloat(
+        args[1].toString('utf8'),
+        args[2].toString('utf8'),
+        args[3].toString('utf8')
+      );
     } else if (cmd === 'PEXPIREAT' && args.length >= 3) {
       const key = args[1].toString('utf8');
       const pxat = Number(args[2].toString('utf8'));
@@ -3162,6 +3212,24 @@ export class StorageEngine {
       const start = parseInt(args[2].toString('utf8'), 10);
       const stop = parseInt(args[3].toString('utf8'), 10);
       this.ltrim(key, start, stop);
+    } else if (cmd === 'LINSERT' && args.length >= 5) {
+      const key = args[1].toString('utf8');
+      const pos = args[2].toString('utf8').toUpperCase();
+      if (pos === 'BEFORE' || pos === 'AFTER') {
+        this.linsert(key, pos, args[3], args[4]);
+      }
+    } else if (cmd === 'LPUSHX' && args.length >= 3) {
+      const key = args[1].toString('utf8');
+      this.lpushx(key, ...args.slice(2));
+    } else if (cmd === 'RPUSHX' && args.length >= 3) {
+      const key = args[1].toString('utf8');
+      this.rpushx(key, ...args.slice(2));
+    } else if (cmd === 'LREM' && args.length >= 4) {
+      const key = args[1].toString('utf8');
+      const count = parseInt(args[2].toString('utf8'), 10);
+      if (Number.isInteger(count)) {
+        this.lrem(key, count, args[3]);
+      }
     } else if (cmd === 'SREM' && args.length >= 3) {
       const key = args[1].toString('utf8');
       const members = args.slice(2).map((b) => b.toString('utf8'));

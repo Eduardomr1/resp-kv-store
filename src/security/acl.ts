@@ -192,6 +192,7 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
   quit: ['fast', 'connection'],
   auth: ['fast', 'connection'],
   command: ['slow', 'connection'],
+  time: ['fast'],
 
   // Client Tracking (parent + subcommands)
   client: ['admin', 'slow', 'connection'],
@@ -228,11 +229,17 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
   get: ['read', 'fast', 'string'],
   mget: ['read', 'fast', 'string'],
   strlen: ['read', 'fast', 'string'],
+  getrange: ['read', 'slow', 'string'],
   set: ['write', 'slow', 'string'],
+  setnx: ['write', 'fast', 'string'],
+  setex: ['write', 'slow', 'string'],
+  psetex: ['write', 'slow', 'string'],
+  setrange: ['write', 'slow', 'string'],
   mset: ['write', 'slow', 'string'],
   msetnx: ['write', 'slow', 'string'],
   incr: ['write', 'fast', 'string'],
   incrby: ['write', 'fast', 'string'],
+  incrbyfloat: ['write', 'fast', 'string'],
   decr: ['write', 'fast', 'string'],
   decrby: ['write', 'fast', 'string'],
   append: ['write', 'fast', 'string'],
@@ -267,19 +274,25 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
   hset: ['write', 'fast', 'hash'],
   hsetnx: ['write', 'fast', 'hash'],
   hincrby: ['write', 'fast', 'hash'],
+  hincrbyfloat: ['write', 'fast', 'hash'],
   hdel: ['write', 'fast', 'hash'],
 
   // Lists
   lrange: ['read', 'slow', 'list'],
   llen: ['read', 'fast', 'list'],
   lindex: ['read', 'slow', 'list'],
+  lpos: ['read', 'slow', 'list'],
   lpush: ['write', 'fast', 'list'],
+  lpushx: ['write', 'fast', 'list'],
   rpush: ['write', 'fast', 'list'],
+  rpushx: ['write', 'fast', 'list'],
   lpop: ['write', 'fast', 'list'],
   rpop: ['write', 'fast', 'list'],
   lset: ['write', 'slow', 'list'],
   ltrim: ['write', 'slow', 'list'],
   lmove: ['write', 'slow', 'list'],
+  linsert: ['write', 'slow', 'list'],
+  lrem: ['write', 'slow', 'list'],
   blpop: ['write', 'slow', 'list', 'blocking'],
   brpop: ['write', 'slow', 'list', 'blocking'],
 
@@ -427,6 +440,12 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
   // Keyspace & Generic Management
   type: ['read', 'fast', 'keyspace'],
   del: ['write', 'slow', 'keyspace'],
+  unlink: ['write', 'fast', 'keyspace'],
+  touch: ['read', 'fast', 'keyspace'],
+  randomkey: ['read', 'slow', 'keyspace'],
+  rename: ['write', 'fast', 'keyspace'],
+  renamenx: ['write', 'fast', 'keyspace'],
+  copy: ['write', 'slow', 'keyspace'],
   exists: ['read', 'fast', 'keyspace'],
   ttl: ['read', 'fast', 'keyspace'],
   pttl: ['read', 'fast', 'keyspace'],
@@ -1250,10 +1269,10 @@ function readRespToken(arg: RESPValue | string | Buffer | undefined): string {
 }
 
 const SINGLE_KEY_READ_COMMANDS = new Set([
-  'TYPE', 'GET', 'STRLEN',
+  'TYPE', 'GET', 'STRLEN', 'GETRANGE',
   'GETBIT', 'BITCOUNT', 'BITPOS', 'BITFIELD_RO',
   'HGET', 'HMGET', 'HEXISTS', 'HGETALL', 'HKEYS', 'HVALS', 'HLEN', 'HSTRLEN', 'HRANDFIELD', 'HSCAN',
-  'LRANGE', 'LLEN', 'LINDEX',
+  'LRANGE', 'LLEN', 'LINDEX', 'LPOS',
   'SMEMBERS', 'SISMEMBER', 'SCARD', 'SMISMEMBER', 'SRANDMEMBER', 'SSCAN',
   'ZSCORE', 'ZRANGE', 'ZCARD', 'ZRANK', 'ZREVRANK', 'ZREVRANGE', 'ZRANGEBYSCORE', 'ZREVRANGEBYSCORE', 'ZCOUNT', 'ZSCAN',
   'GEOPOS', 'GEODIST', 'GEOSEARCH',
@@ -1271,8 +1290,9 @@ const SINGLE_KEY_READ_COMMANDS = new Set([
 ]);
 
 const SINGLE_KEY_WRITE_COMMANDS = new Set([
+  'SETNX', 'SETEX', 'PSETEX', 'SETRANGE',
   'HSET', 'HSETNX', 'HDEL',
-  'LPUSH', 'RPUSH', 'LSET', 'LTRIM',
+  'LPUSH', 'LPUSHX', 'RPUSH', 'RPUSHX', 'LSET', 'LTRIM', 'LINSERT', 'LREM',
   'SADD', 'SREM',
   'ZADD', 'ZREM',
   'GEOADD',
@@ -1289,8 +1309,8 @@ const SINGLE_KEY_WRITE_COMMANDS = new Set([
 ]);
 
 const SINGLE_KEY_READWRITE_COMMANDS = new Set([
-  'INCR', 'INCRBY', 'DECR', 'DECRBY', 'APPEND', 'GETDEL', 'GETEX',
-  'HINCRBY',
+  'INCR', 'INCRBY', 'INCRBYFLOAT', 'DECR', 'DECRBY', 'APPEND', 'GETDEL', 'GETEX',
+  'HINCRBY', 'HINCRBYFLOAT',
   'LPOP', 'RPOP',
   'SPOP',
   'ZINCRBY', 'ZPOPMIN', 'ZPOPMAX',
@@ -1299,7 +1319,7 @@ const SINGLE_KEY_READWRITE_COMMANDS = new Set([
 ]);
 
 const MULTI_KEY_READ_COMMANDS = new Set([
-  'EXISTS', 'WATCH', 'MGET', 'PFCOUNT', 'SUNION', 'SINTER', 'SDIFF',
+  'EXISTS', 'TOUCH', 'WATCH', 'MGET', 'PFCOUNT', 'SUNION', 'SINTER', 'SDIFF',
 ]);
 
 /**
@@ -1385,7 +1405,8 @@ export function extractCommandResources(
       break;
     }
 
-    case 'DEL': {
+    case 'DEL':
+    case 'UNLINK': {
       for (let i = 1; i < args.length; i++) {
         keys.push({ key: readRespToken(args[i]), mode: 'write' });
       }
@@ -1411,8 +1432,16 @@ export function extractCommandResources(
     }
 
     case 'LMOVE':
-    case 'SMOVE': {
+    case 'SMOVE':
+    case 'RENAME':
+    case 'RENAMENX': {
       if (args.length >= 2) keys.push({ key: readRespToken(args[1]), mode: 'readwrite' });
+      if (args.length >= 3) keys.push({ key: readRespToken(args[2]), mode: 'write' });
+      break;
+    }
+
+    case 'COPY': {
+      if (args.length >= 2) keys.push({ key: readRespToken(args[1]), mode: 'read' });
       if (args.length >= 3) keys.push({ key: readRespToken(args[2]), mode: 'write' });
       break;
     }
