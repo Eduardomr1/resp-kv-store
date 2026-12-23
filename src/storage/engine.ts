@@ -3810,6 +3810,43 @@ export class StorageEngine {
       const key = args[1].toString('utf8');
       const members = args.slice(2).map((b) => b.toString('utf8'));
       this.zrem(key, ...members);
+    } else if (cmd === 'ZREMRANGEBYRANK' && args.length === 4) {
+      const key = args[1].toString('utf8');
+      const start = parseInt(args[2].toString('utf8'), 10);
+      const stop = parseInt(args[3].toString('utf8'), 10);
+      if (Number.isInteger(start) && Number.isInteger(stop)) {
+        this.zremrangebyrank(key, start, stop);
+      }
+    } else if (cmd === 'ZREMRANGEBYSCORE' && args.length === 4) {
+      const key = args[1].toString('utf8');
+      this.zremrangebyscore(key, args[2].toString('utf8'), args[3].toString('utf8'));
+    } else if ((cmd === 'ZUNIONSTORE' || cmd === 'ZINTERSTORE') && args.length >= 4) {
+      const dest = args[1].toString('utf8');
+      const numkeys = parseInt(args[2].toString('utf8'), 10);
+      if (Number.isInteger(numkeys) && numkeys >= 0 && args.length >= 3 + numkeys) {
+        const keys = args.slice(3, 3 + numkeys).map((b) => b.toString('utf8'));
+        let weights: number[] | undefined;
+        let aggregate: ZStoreAggregate | undefined;
+        for (let i = 3 + numkeys; i < args.length; i++) {
+          const opt = args[i].toString('utf8').toUpperCase();
+          if (opt === 'WEIGHTS' && i + numkeys < args.length) {
+            weights = [];
+            for (let j = 0; j < numkeys; j++) {
+              weights.push(Number(args[++i].toString('utf8')));
+            }
+          } else if (opt === 'AGGREGATE' && i + 1 < args.length) {
+            const agg = args[++i].toString('utf8').toUpperCase();
+            if (agg === 'SUM' || agg === 'MIN' || agg === 'MAX') {
+              aggregate = agg;
+            }
+          }
+        }
+        if (cmd === 'ZUNIONSTORE') {
+          this.zunionstore(dest, keys, { weights, aggregate });
+        } else {
+          this.zinterstore(dest, keys, { weights, aggregate });
+        }
+      }
     } else if (cmd === 'XADD' && args.length >= 5) {
       const key = args[1].toString('utf8');
       const id = args[2].toString('utf8');
@@ -3818,6 +3855,25 @@ export class StorageEngine {
         fields.push([args[i].toString('utf8'), args[i + 1]]);
       }
       this.xadd(key, id, fields);
+    } else if (cmd === 'XDEL' && args.length >= 3) {
+      const key = args[1].toString('utf8');
+      const ids = args.slice(2).map((b) => b.toString('utf8'));
+      this.xdel(key, ...ids);
+    } else if (cmd === 'XTRIM' && args.length >= 4) {
+      const key = args[1].toString('utf8');
+      const strategy = args[2].toString('utf8').toUpperCase();
+      let idx = 3;
+      let exact = true;
+      const maybeMod = args[idx].toString('utf8');
+      if (maybeMod === '=' || maybeMod === '~') {
+        exact = maybeMod === '=';
+        idx++;
+      }
+      if ((strategy === 'MAXLEN' || strategy === 'MINID') && idx < args.length) {
+        const rawThreshold = args[idx].toString('utf8');
+        const threshold = strategy === 'MAXLEN' ? parseInt(rawThreshold, 10) : rawThreshold;
+        this.xtrim(key, strategy, threshold, exact);
+      }
     } else if (cmd === 'TOPK.RESERVE' && args.length >= 3) {
       const key = args[1].toString('utf8');
       const k = Number(args[2].toString('utf8'));

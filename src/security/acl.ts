@@ -328,9 +328,15 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
   zrangebyscore: ['read', 'slow', 'sortedset'],
   zrevrangebyscore: ['read', 'slow', 'sortedset'],
   zcount: ['read', 'fast', 'sortedset'],
+  zlexcount: ['read', 'fast', 'sortedset'],
+  zrangebylex: ['read', 'slow', 'sortedset'],
   zscan: ['read', 'slow', 'sortedset'],
   zadd: ['write', 'fast', 'sortedset'],
   zrem: ['write', 'fast', 'sortedset'],
+  zremrangebyrank: ['write', 'slow', 'sortedset'],
+  zremrangebyscore: ['write', 'slow', 'sortedset'],
+  zunionstore: ['write', 'slow', 'sortedset'],
+  zinterstore: ['write', 'slow', 'sortedset'],
   zincrby: ['write', 'fast', 'sortedset'],
   zpopmin: ['write', 'fast', 'sortedset'],
   zpopmax: ['write', 'fast', 'sortedset'],
@@ -436,6 +442,10 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
 
   // Streams
   xadd: ['write', 'fast', 'stream'],
+  xdel: ['write', 'fast', 'stream'],
+  xtrim: ['write', 'slow', 'stream'],
+  xinfo: ['read', 'slow', 'stream'],
+  'xinfo|stream': ['read', 'slow', 'stream'],
   xrange: ['read', 'slow', 'stream'],
   xrevrange: ['read', 'slow', 'stream'],
   xlen: ['read', 'fast', 'stream'],
@@ -1278,7 +1288,7 @@ const SINGLE_KEY_READ_COMMANDS = new Set([
   'HGET', 'HMGET', 'HEXISTS', 'HGETALL', 'HKEYS', 'HVALS', 'HLEN', 'HSTRLEN', 'HRANDFIELD', 'HSCAN',
   'LRANGE', 'LLEN', 'LINDEX', 'LPOS',
   'SMEMBERS', 'SISMEMBER', 'SCARD', 'SMISMEMBER', 'SRANDMEMBER', 'SSCAN',
-  'ZSCORE', 'ZRANGE', 'ZCARD', 'ZRANK', 'ZREVRANK', 'ZREVRANGE', 'ZRANGEBYSCORE', 'ZREVRANGEBYSCORE', 'ZCOUNT', 'ZSCAN',
+  'ZSCORE', 'ZMSCORE', 'ZRANGE', 'ZCARD', 'ZRANDMEMBER', 'ZRANK', 'ZREVRANK', 'ZREVRANGE', 'ZRANGEBYSCORE', 'ZREVRANGEBYSCORE', 'ZCOUNT', 'ZLEXCOUNT', 'ZRANGEBYLEX', 'ZSCAN',
   'GEOPOS', 'GEODIST', 'GEOSEARCH',
   'BF.EXISTS', 'BF.MEXISTS', 'BF.INFO',
   'CMS.QUERY', 'CMS.INFO',
@@ -1298,7 +1308,7 @@ const SINGLE_KEY_WRITE_COMMANDS = new Set([
   'HSET', 'HSETNX', 'HDEL',
   'LPUSH', 'LPUSHX', 'RPUSH', 'RPUSHX', 'LSET', 'LTRIM', 'LINSERT', 'LREM',
   'SADD', 'SREM',
-  'ZADD', 'ZREM',
+  'ZADD', 'ZREM', 'ZREMRANGEBYRANK', 'ZREMRANGEBYSCORE',
   'GEOADD',
   'BF.RESERVE', 'BF.ADD', 'BF.MADD',
   'CMS.INITBYDIM', 'CMS.INITBYPROB', 'CMS.INCRBY',
@@ -1309,7 +1319,7 @@ const SINGLE_KEY_WRITE_COMMANDS = new Set([
   'JSON.SET', 'JSON.DEL', 'JSON.FORGET', 'JSON.CLEAR',
   'VADD', 'VREM', 'VSETATTR',
   'EXPIRE', 'PEXPIRE', 'EXPIREAT', 'PEXPIREAT', 'PERSIST', 'RESTORE',
-  'XADD', 'SETBIT', 'PFADD',
+  'XADD', 'XDEL', 'XTRIM', 'SETBIT', 'PFADD',
 ]);
 
 const SINGLE_KEY_READWRITE_COMMANDS = new Set([
@@ -1341,7 +1351,11 @@ export function extractCommandResources(
 
   if (PARENT_SUBCOMMANDS_MAP.has(cmd.toLowerCase()) && args.length >= 2) {
     subcommand = readRespToken(args[1]).toUpperCase();
-    if ((cmd === 'MEMORY' && subcommand === 'USAGE') || (cmd === 'OBJECT' && subcommand === 'ENCODING')) {
+    if (
+      (cmd === 'MEMORY' && subcommand === 'USAGE') ||
+      (cmd === 'OBJECT' && subcommand === 'ENCODING') ||
+      (cmd === 'XINFO' && subcommand === 'STREAM')
+    ) {
       if (args.length >= 3) {
         keys.push({ key: readRespToken(args[2]), mode: 'read' });
       }
@@ -1483,7 +1497,9 @@ export function extractCommandResources(
     }
 
     case 'CMS.MERGE':
-    case 'TDIGEST.MERGE': {
+    case 'TDIGEST.MERGE':
+    case 'ZUNIONSTORE':
+    case 'ZINTERSTORE': {
       if (args.length >= 2) keys.push({ key: readRespToken(args[1]), mode: 'write' });
       if (args.length >= 3) {
         const numKeys = Number(readRespToken(args[2]));
