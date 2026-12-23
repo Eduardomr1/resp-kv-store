@@ -294,7 +294,7 @@ export class TCPServer {
     'SADD', 'SREM', 'SPOP', 'SMOVE', 'SUNIONSTORE', 'SINTERSTORE', 'SDIFFSTORE',
     'ZADD', 'ZINCRBY', 'ZREM', 'ZREMRANGEBYRANK', 'ZREMRANGEBYSCORE', 'ZUNIONSTORE', 'ZINTERSTORE', 'ZPOPMIN', 'ZPOPMAX', 'ZMPOP',
     'EXPIRE', 'PEXPIRE', 'EXPIREAT', 'PEXPIREAT', 'PERSIST',
-    'FLUSHALL', 'FLUSHDB', 'XADD', 'SETBIT', 'BITOP', 'BITFIELD', 'PFADD', 'PFMERGE',
+    'FLUSHALL', 'FLUSHDB', 'XADD', 'XDEL', 'XTRIM', 'SETBIT', 'BITOP', 'BITFIELD', 'PFADD', 'PFMERGE',
     'BF.RESERVE', 'BF.ADD', 'BF.MADD', 'CMS.INITBYDIM', 'CMS.INITBYPROB', 'CMS.INCRBY', 'CMS.MERGE',
     'CF.RESERVE', 'CF.ADD', 'CF.ADDNX', 'CF.INSERT', 'CF.DEL',
     'TOPK.RESERVE', 'TOPK.ADD', 'TOPK.INCRBY',
@@ -5209,6 +5209,99 @@ export class TCPServer {
           }
           const key = (args[1] as any).value.toString('utf8');
           return RESPSerializer.encodeInteger(this.engine.xlen(key));
+        }
+
+        case 'XDEL': {
+          if (args.length < 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'xdel' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const ids = args.slice(2).map((a: any) => a.value.toString('utf8'));
+          try {
+            const removed = this.engine.xdel(key, ...ids);
+            this.lastCommandMutated = removed > 0;
+            return RESPSerializer.encodeInteger(removed);
+          } catch (err: any) {
+            this.lastCommandMutated = false;
+            if (err instanceof WrongTypeError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'XTRIM': {
+          if (args.length < 4 || args.length > 5) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'xtrim' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const strategy = (args[2] as any).value.toString('utf8').toUpperCase();
+          if (strategy !== 'MAXLEN' && strategy !== 'MINID') {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('syntax error');
+          }
+          let idx = 3;
+          let exact = true;
+          const maybeMod = (args[idx] as any).value.toString('utf8');
+          if (maybeMod === '=' || maybeMod === '~') {
+            exact = maybeMod === '=';
+            idx++;
+          }
+          if (idx !== args.length - 1) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('syntax error');
+          }
+          const rawThreshold = (args[idx] as any).value.toString('utf8');
+          try {
+            const removed = this.engine.xtrim(key, strategy, rawThreshold, exact);
+            this.lastCommandMutated = removed > 0;
+            return RESPSerializer.encodeInteger(removed);
+          } catch (err: any) {
+            this.lastCommandMutated = false;
+            if (err instanceof WrongTypeError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'XINFO': {
+          if (args.length < 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'xinfo' command");
+          }
+          const sub = (args[1] as any).value.toString('utf8').toUpperCase();
+          if (sub !== 'STREAM' || args.length !== 3) {
+            return RESPSerializer.encodeError(
+              sub !== 'STREAM'
+                ? `unknown subcommand '${sub.toLowerCase()}'. Try XINFO STREAM <key>.`
+                : "wrong number of arguments for 'xinfo|stream' command"
+            );
+          }
+          const key = (args[2] as any).value.toString('utf8');
+          try {
+            const info = this.engine.xinfoStream(key);
+            const formatEntry = (e: StreamEntry | null): any => {
+              if (!e) return null;
+              const flat: (string | Buffer)[] = [];
+              for (const [k, v] of e.fields) {
+                flat.push(k, v);
+              }
+              return [e.id, flat];
+            };
+            return RESPSerializer.encodeArray([
+              'length',
+              info.length,
+              'last-generated-id',
+              info['last-generated-id'],
+              'entries-added',
+              info['entries-added'],
+              'first-entry',
+              formatEntry(info['first-entry']),
+              'last-entry',
+              formatEntry(info['last-entry']),
+            ]);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
         }
 
         case 'XREAD': {
