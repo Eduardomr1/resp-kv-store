@@ -292,7 +292,7 @@ export class TCPServer {
     'HSET', 'HSETNX', 'HINCRBY', 'HINCRBYFLOAT', 'HDEL',
     'LPUSH', 'LPUSHX', 'RPUSH', 'RPUSHX', 'LPOP', 'RPOP', 'LSET', 'LTRIM', 'LMOVE', 'LINSERT', 'LREM',
     'SADD', 'SREM', 'SPOP', 'SMOVE', 'SUNIONSTORE', 'SINTERSTORE', 'SDIFFSTORE',
-    'ZADD', 'ZINCRBY', 'ZREM', 'ZPOPMIN', 'ZPOPMAX', 'ZMPOP',
+    'ZADD', 'ZINCRBY', 'ZREM', 'ZREMRANGEBYRANK', 'ZREMRANGEBYSCORE', 'ZUNIONSTORE', 'ZINTERSTORE', 'ZPOPMIN', 'ZPOPMAX', 'ZMPOP',
     'EXPIRE', 'PEXPIRE', 'EXPIREAT', 'PEXPIREAT', 'PERSIST',
     'FLUSHALL', 'FLUSHDB', 'XADD', 'SETBIT', 'BITOP', 'BITFIELD', 'PFADD', 'PFMERGE',
     'BF.RESERVE', 'BF.ADD', 'BF.MADD', 'CMS.INITBYDIM', 'CMS.INITBYPROB', 'CMS.INCRBY', 'CMS.MERGE',
@@ -2184,6 +2184,162 @@ export class TCPServer {
             return RESPSerializer.encodeInteger(this.engine.zcount(key, minSpec, maxSpec));
           } catch (err: any) {
             if (err instanceof WrongTypeError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'ZLEXCOUNT': {
+          if (args.length !== 4) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'zlexcount' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const minSpec = (args[2] as any).value.toString('utf8');
+          const maxSpec = (args[3] as any).value.toString('utf8');
+          try {
+            return RESPSerializer.encodeInteger(this.engine.zlexcount(key, minSpec, maxSpec));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'ZRANGEBYLEX': {
+          if (args.length < 4) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'zrangebylex' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const minSpec = (args[2] as any).value.toString('utf8');
+          const maxSpec = (args[3] as any).value.toString('utf8');
+          let offset: number | undefined;
+          let count: number | undefined;
+          if (args.length === 7 && (args[4] as any).value.toString('utf8').toUpperCase() === 'LIMIT') {
+            const parsedOffset = TCPServer.parseStrictInt((args[5] as any).value.toString('utf8'));
+            const parsedCount = TCPServer.parseStrictInt((args[6] as any).value.toString('utf8'));
+            if (parsedOffset === null || parsedCount === null) {
+              return RESPSerializer.encodeError('value is not an integer or out of range');
+            }
+            offset = parsedOffset;
+            count = parsedCount;
+          } else if (args.length !== 4) {
+            return RESPSerializer.encodeError('syntax error');
+          }
+          try {
+            return RESPSerializer.encodeArray(this.engine.zrangebylex(key, minSpec, maxSpec, offset, count));
+          } catch (err: any) {
+            if (err instanceof WrongTypeError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'ZREMRANGEBYRANK': {
+          if (args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'zremrangebyrank' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const start = TCPServer.parseStrictInt((args[2] as any).value.toString('utf8'));
+          const stop = TCPServer.parseStrictInt((args[3] as any).value.toString('utf8'));
+          if (start === null || stop === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('value is not an integer or out of range');
+          }
+          const removed = this.engine.zremrangebyrank(key, start, stop);
+          this.lastCommandMutated = removed > 0;
+          return RESPSerializer.encodeInteger(removed);
+        }
+
+        case 'ZREMRANGEBYSCORE': {
+          if (args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'zremrangebyscore' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const minSpec = (args[2] as any).value.toString('utf8');
+          const maxSpec = (args[3] as any).value.toString('utf8');
+          try {
+            const removed = this.engine.zremrangebyscore(key, minSpec, maxSpec);
+            this.lastCommandMutated = removed > 0;
+            return RESPSerializer.encodeInteger(removed);
+          } catch (err: any) {
+            this.lastCommandMutated = false;
+            if (err instanceof WrongTypeError) throw err;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'ZUNIONSTORE':
+        case 'ZINTERSTORE': {
+          if (args.length < 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(
+              `wrong number of arguments for '${commandName.toLowerCase()}' command`
+            );
+          }
+          const dest = (args[1] as any).value.toString('utf8');
+          const numkeys = TCPServer.parseStrictInt((args[2] as any).value.toString('utf8'));
+          if (numkeys === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('value is not an integer or out of range');
+          }
+          if (numkeys <= 0) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('at least 1 input key is needed for ' + commandName.toLowerCase() + ' command');
+          }
+          if (args.length < 3 + numkeys) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('syntax error');
+          }
+          const keys = args.slice(3, 3 + numkeys).map((a: any) => a.value.toString('utf8'));
+          let weights: number[] | undefined;
+          let aggregate: 'SUM' | 'MIN' | 'MAX' | undefined;
+          for (let i = 3 + numkeys; i < args.length; i++) {
+            const opt = (args[i] as any).value.toString('utf8').toUpperCase();
+            if (opt === 'WEIGHTS') {
+              if (i + numkeys >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('syntax error');
+              }
+              weights = [];
+              for (let j = 0; j < numkeys; j++) {
+                const rawW = (args[++i] as any).value.toString('utf8').trim();
+                const lowerW = rawW.toLowerCase();
+                let parsedW: number;
+                if (lowerW === '+inf' || lowerW === 'inf') parsedW = Infinity;
+                else if (lowerW === '-inf') parsedW = -Infinity;
+                else {
+                  parsedW = Number(rawW);
+                  if (rawW.length === 0 || Number.isNaN(parsedW)) {
+                    this.lastCommandMutated = false;
+                    return RESPSerializer.encodeError('weight value is not a float');
+                  }
+                }
+                weights.push(parsedW);
+              }
+            } else if (opt === 'AGGREGATE') {
+              if (i + 1 >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('syntax error');
+              }
+              const agg = (args[++i] as any).value.toString('utf8').toUpperCase();
+              if (agg !== 'SUM' && agg !== 'MIN' && agg !== 'MAX') {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('syntax error');
+              }
+              aggregate = agg;
+            } else {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('syntax error');
+            }
+          }
+          try {
+            const count =
+              commandName === 'ZUNIONSTORE'
+                ? this.engine.zunionstore(dest, keys, { weights, aggregate })
+                : this.engine.zinterstore(dest, keys, { weights, aggregate });
+            return RESPSerializer.encodeInteger(count);
+          } catch (err: any) {
+            this.lastCommandMutated = false;
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
             return RESPSerializer.encodeError(err.message);
           }
         }
