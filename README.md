@@ -569,7 +569,7 @@ redis-cli -p 6379 INFO
 
 ## 🧪 Unit & Integration Tests
 
-The project includes 35 test files (68 suites) with **271 automated tests** covering every subsystem:
+The project includes 36 test files (71 suites) with **276 automated tests** covering every subsystem:
 
 ```bash
 npm test
@@ -609,8 +609,9 @@ npm test
 31. `tests/key_management.test.ts`: Key management (`RENAME`, `RENAMENX`, `COPY`, `UNLINK`, `TOUCH`, `RANDOMKEY`) and `TIME` across `StorageEngine`, OOM rollback, TimeSeries label re-indexing, AOF replay/compaction, keyspace notifications, `WATCH` OCC, ACL permissions, and live TCP.
 32. `tests/list_ext.test.ts`: List extensions (`LPOS` with `RANK`/`COUNT`/`MAXLEN`, `LINSERT`, `LPUSHX`, `RPUSHX`, `LREM`) covering binary safety, OOM rollback, `WrongTypeError`, keyspace notifications, AOF replay/compaction, `WATCH` OCC, ACL enforcement, and live TCP.
 33. `tests/strings_hash_ext.test.ts`: String & Hash extensions (`SETNX`, `SETEX`, `PSETEX`, `GETRANGE`, `SETRANGE`, `INCRBYFLOAT`, `HINCRBYFLOAT`) covering binary Buffer slicing/zero-padding, finite float validation & precision, TTL preservation, keyspace notifications, AOF replay/compaction, `WATCH` OCC, ACL enforcement, and live TCP.
+34. `tests/set_zset_ext.test.ts`: Set & Sorted Set extensions (`SINTERCARD`, `ZMSCORE`, `ZINTERCARD`, `ZRANDMEMBER` with `LIMIT` and `WITHSCORES`) covering `StorageEngine` unit behavior, `WrongTypeError`, ACL enforcement, and live TCP integration.
 
-**Test execution result**: `271 pass, 0 fail (100% passing)`.
+**Test execution result**: `276 pass, 0 fail (100% passing)`.
 
 ---
 
