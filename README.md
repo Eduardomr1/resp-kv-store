@@ -350,6 +350,24 @@ Engineered with **Systems & Backend Core Engineering** standards: full binary sa
   - Per-socket `ClientSession` registry tracking monotonic connection `id`, `name`, `user`, `addr`, `age`, `idle`, `flags`, Pub/Sub/MULTI counts, and last `cmd`.
   - Supported commands: `CLIENT ID`, `CLIENT SETNAME name` (empty string clears), `CLIENT GETNAME`, and `CLIENT LIST [TYPE normal|pubsub] [ID id ...]`.
 
+### 28. Extended Key Management, List, String & Hash Commands + `TIME`
+- **Key Management & Server Clock**:
+  - `RENAME source destination` / `RENAMENX source destination`: Atomic key renaming across all 14 data types preserving TTLs and updating secondary TimeSeries label indices, with keyspace notifications (`rename_from`, `rename_to`), AOF replay, and `WATCH` OCC invalidation on both source and destination.
+  - `COPY source destination [DB 0] [REPLACE]`: Deep-clones polymorphic structures and TTLs with atomic `OOMError` rollback, `copy_to` keyspace notifications, AOF durability, and destination-only `WATCH` invalidation.
+  - `UNLINK key [key ...]`: Non-blocking key deletion with `unlink` keyspace notifications, memory reclamation, and AOF replay.
+  - `TOUCH key [key ...]`: Refreshes LRU/LFU access metadata for existing keys without altering TTLs.
+  - `RANDOMKEY`: Samples a random non-expired key from the keyspace (lazily purging expired candidates).
+  - `TIME`: Returns monotonic microsecond server wall-clock time as `[unixSeconds, microSeconds]`.
+- **List Extensions**:
+  - `LPOS key element [RANK rank] [COUNT num-matches] [MAXLEN len]`: Binary-safe forward or reverse (`RANK < 0`) element position lookup with comparison budget bounds.
+  - `LINSERT key BEFORE|AFTER pivot element`: Inserts relative to the first pivot match (`0` if key missing, `-1` if pivot missing) with atomic `OOMError` rollback.
+  - `LPUSHX key element [element ...]` / `RPUSHX key element [element ...]`: Conditional head/tail pushes only when the target list already exists.
+  - `LREM key count element`: Removes matching elements from head (`count > 0`), tail (`count < 0`), or all occurrences (`count = 0`), auto-deleting emptied keys.
+- **String & Hash Extensions**:
+  - `SETNX key value` / `SETEX key seconds value` / `PSETEX key milliseconds value`: Conditional set-if-absent and atomic set-with-TTL primitives.
+  - `GETRANGE key start end` / `SETRANGE key offset value`: Binary-safe `Buffer` byte slicing with negative-index clamping, automatic `\0` zero-padding on extension, empty-value no-op semantics, and TTL preservation.
+  - `INCRBYFLOAT key increment` / `HINCRBYFLOAT key field increment`: Strict finite floating-point arithmetic with overflow/NaN rejection, precision normalization, and TTL preservation.
+
 ---
 
 ## 🚀 Quick Start
@@ -522,6 +540,27 @@ redis-cli -p 6379 CLIENT SETNAME analytics-worker
 redis-cli -p 6379 CLIENT LIST
 # Output: id=1 addr=127.0.0.1:... name=analytics-worker age=0 idle=0 flags=N db=0 sub=0 psub=0 multi=-1 cmd=client user=reader
 
+# Key Management, List, String & Hash Extensions + TIME
+redis-cli -p 6379 SETEX session:1 120 "hello world"
+# Output: OK
+redis-cli -p 6379 SETRANGE session:1 6 "REDIS"
+# Output: (integer) 11
+redis-cli -p 6379 GETRANGE session:1 0 10
+# Output: "hello REDIS"
+redis-cli -p 6379 INCRBYFLOAT metrics:rate 0.25
+# Output: "0.25"
+redis-cli -p 6379 HINCRBYFLOAT stats:api avg_ms 12.5
+# Output: "12.5"
+redis-cli -p 6379 RPUSH jobs a b c b
+redis-cli -p 6379 LPOS jobs b RANK -1 COUNT 2
+# Output: 1) (integer) 3  2) (integer) 1
+redis-cli -p 6379 LINSERT jobs BEFORE c mid
+# Output: (integer) 5
+redis-cli -p 6379 COPY jobs jobs:backup REPLACE
+# Output: (integer) 1
+redis-cli -p 6379 TIME
+# Output: 1) "<unix-seconds>"  2) "<microseconds>"
+
 redis-cli -p 6379 SAVE
 redis-cli -p 6379 INFO
 ```
@@ -530,7 +569,7 @@ redis-cli -p 6379 INFO
 
 ## 🧪 Unit & Integration Tests
 
-The project includes 32 test files (56 suites) with **256 automated tests** covering every subsystem:
+The project includes 35 test files (68 suites) with **271 automated tests** covering every subsystem:
 
 ```bash
 npm test
@@ -567,8 +606,11 @@ npm test
 28. `tests/vectorset.test.ts`: Vector Similarity Sets (`vectorset` / `vecset-rl`): Cosine/L2/Dot metrics, `NOQUANT`/`Q8`/`BIN` quantization, `REDUCE` projection, dimensionality invariants, JSON attributes and compiled `FILTER` predicates, `VSET` binary codec, `StorageEngine` lifecycle with `OOMError` rollback and keyspace events, RDB/`DUMP`/`RESTORE`/AOF persistence, and full `V*` suite over live TCP.
 29. `tests/bitfield.test.ts`: `BITFIELD` and `BITFIELD_RO` bit-level integer fields (`i1`–`i64`, `u1`–`u63`, `#index` offsets, `WRAP`/`SAT`/`FAIL` overflow modes), TTL preservation, `OOMError` rollback, AOF/RDB/`DUMP`/`RESTORE` persistence, OCC `WATCH`, and live TCP integration.
 30. `tests/acl.test.ts`: ACL Role-Based Security (`AclManager` rule parsing, timing-safe SHA-256 hashing, command categories, `+/-` precedence, `~`/`%R~`/`%W~`/`&` globs, `-NOPERM` diagnostics, `AUTH`, `ACL *`, `CLIENT *` tracking, `SLOWLOG` redaction, and `default` user toggle/restore compatibility).
+31. `tests/key_management.test.ts`: Key management (`RENAME`, `RENAMENX`, `COPY`, `UNLINK`, `TOUCH`, `RANDOMKEY`) and `TIME` across `StorageEngine`, OOM rollback, TimeSeries label re-indexing, AOF replay/compaction, keyspace notifications, `WATCH` OCC, ACL permissions, and live TCP.
+32. `tests/list_ext.test.ts`: List extensions (`LPOS` with `RANK`/`COUNT`/`MAXLEN`, `LINSERT`, `LPUSHX`, `RPUSHX`, `LREM`) covering binary safety, OOM rollback, `WrongTypeError`, keyspace notifications, AOF replay/compaction, `WATCH` OCC, ACL enforcement, and live TCP.
+33. `tests/strings_hash_ext.test.ts`: String & Hash extensions (`SETNX`, `SETEX`, `PSETEX`, `GETRANGE`, `SETRANGE`, `INCRBYFLOAT`, `HINCRBYFLOAT`) covering binary Buffer slicing/zero-padding, finite float validation & precision, TTL preservation, keyspace notifications, AOF replay/compaction, `WATCH` OCC, ACL enforcement, and live TCP.
 
-**Test execution result**: `256 pass, 0 fail (100% passing)`.
+**Test execution result**: `271 pass, 0 fail (100% passing)`.
 
 ---
 
@@ -647,7 +689,7 @@ resp-kv-store/
 │   └── transactions/            # MULTI/EXEC transaction engine and optimistic WATCH locking
 │       ├── manager.ts
 │       └── types.ts
-├── tests/                       # 32 unit and integration test files (256 tests)
+├── tests/                       # 35 unit and integration test files (271 tests)
 ├── package.json
 └── tsconfig.json
 ```
