@@ -1,4 +1,4 @@
-import { SkipList, parseScoreBound, type ScoreRangeOptions } from './skiplist.ts';
+import { SkipList, parseScoreBound, parseLexBound, type ScoreRangeOptions } from './skiplist.ts';
 import { RedisStream, type StreamEntry } from './stream.ts';
 import { BitmapHelper, type BitfieldOp } from './bitmap.ts';
 import { HyperLogLog } from './hll.ts';
@@ -61,11 +61,15 @@ import { RDBEncoder, RDBDecoder } from './rdb.ts';
 import {
   type StorageEntry,
   type StorageData,
+  type ZSetData,
   type RedisDataType,
   type SetOptions,
   type GetExOptions,
   type RestoreOptions,
   type LPosOptions,
+  type ZStoreAggregate,
+  type ZStoreOptions,
+  type StreamTrimStrategy,
   type EngineOptions,
   type StorageStats,
   WrongTypeError,
@@ -2292,7 +2296,13 @@ export class StorageEngine {
     return zsetData.memberScores.get(member) ?? null;
   }
 
-  public zmscore(key: string, members: string[]): (string | null)[] {
+  public zmscore(key: string, members: string[]): (string | null)[];
+  public zmscore(key: string, ...members: string[]): (string | null)[];
+  public zmscore(key: string, ...membersOrArray: (string | string[])[]): (string | null)[] {
+    const members: string[] =
+      membersOrArray.length === 1 && Array.isArray(membersOrArray[0])
+        ? membersOrArray[0]
+        : (membersOrArray as string[]);
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
       this.emitKeyspace('missed', 'missed', key);
@@ -2638,6 +2648,319 @@ export class StorageEngine {
       }
     }
     return null;
+  }
+
+  public zremrangebyrank(key: string, start: number, stop: number): number {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) return 0;
+    if (entry.data.type !== 'zset') throw new WrongTypeError();
+
+    const zsetData = entry.data as ZSetData;
+    const removed = zsetData.value.removeRangeByRank(start, stop);
+
+    for (const item of removed) {
+      zsetData.memberScores.delete(item.member);
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes - (Buffer.byteLength(item.member) + 48)
+      );
+    }
+
+    if (removed.length > 0) {
+      entry.updatedAt = Date.now();
+      this.recordAccess(entry);
+      this.logAOF(['ZREMRANGEBYRANK', key, start.toString(), stop.toString()]);
+      this.emitKeyspace('zset', 'zremrangebyrank', key);
+    }
+
+    if (zsetData.memberScores.size === 0) {
+      this.deleteInternal(key, false, false);
+      if (removed.length > 0) {
+        this.emitKeyspace('generic', 'del', key);
+      }
+    }
+
+    return removed.length;
+  }
+
+  public zremrangebyscore(key: string, minSpec: string, maxSpec: string): number {
+    const min = parseScoreBound(minSpec);
+    const max = parseScoreBound(maxSpec);
+
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) return 0;
+    if (entry.data.type !== 'zset') throw new WrongTypeError();
+
+    const zsetData = entry.data as ZSetData;
+    const removed = zsetData.value.removeRangeByScore(min, max);
+
+    for (const item of removed) {
+      zsetData.memberScores.delete(item.member);
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes - (Buffer.byteLength(item.member) + 48)
+      );
+    }
+
+    if (removed.length > 0) {
+      entry.updatedAt = Date.now();
+      this.recordAccess(entry);
+      this.logAOF(['ZREMRANGEBYSCORE', key, minSpec, maxSpec]);
+      this.emitKeyspace('zset', 'zremrangebyscore', key);
+    }
+
+    if (zsetData.memberScores.size === 0) {
+      this.deleteInternal(key, false, false);
+      if (removed.length > 0) {
+        this.emitKeyspace('generic', 'del', key);
+      }
+    }
+
+    return removed.length;
+  }
+
+  public zlexcount(key: string, minSpec: string, maxSpec: string): number {
+    const min = parseLexBound(minSpec);
+    const max = parseLexBound(maxSpec);
+
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return 0;
+    }
+    if (entry.data.type !== 'zset') throw new WrongTypeError();
+    this.recordAccess(entry);
+
+    const zsetData = entry.data as ZSetData;
+    return zsetData.value.lexCount(min, max);
+  }
+
+  public zrangebylex(
+    key: string,
+    minSpec: string,
+    maxSpec: string,
+    offset?: number,
+    count?: number
+  ): string[] {
+    const min = parseLexBound(minSpec);
+    const max = parseLexBound(maxSpec);
+
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      return [];
+    }
+    if (entry.data.type !== 'zset') throw new WrongTypeError();
+    this.recordAccess(entry);
+
+    const zsetData = entry.data as ZSetData;
+    return zsetData.value.rangeByLex(min, max, offset, count);
+  }
+
+  public zunionstore(dest: string, keys: string[], options: ZStoreOptions = {}): number {
+    return this.zsetCombineStore(dest, keys, 'union', options);
+  }
+
+  public zinterstore(dest: string, keys: string[], options: ZStoreOptions = {}): number {
+    return this.zsetCombineStore(dest, keys, 'inter', options);
+  }
+
+  private zsetCombineStore(
+    dest: string,
+    keys: string[],
+    mode: 'union' | 'inter',
+    options: ZStoreOptions = {}
+  ): number {
+    const aggregate: ZStoreAggregate = options.aggregate ?? 'SUM';
+    if (aggregate !== 'SUM' && aggregate !== 'MIN' && aggregate !== 'MAX') {
+      throw new Error('ERR syntax error');
+    }
+
+    let weights: number[];
+    if (options.weights !== undefined) {
+      if (options.weights.length !== keys.length) {
+        throw new Error('ERR syntax error');
+      }
+      for (const w of options.weights) {
+        if (Number.isNaN(w)) {
+          throw new Error('ERR weight value is not a float');
+        }
+      }
+      weights = options.weights;
+    } else {
+      weights = keys.map(() => 1);
+    }
+
+    type ScoredSource = {
+      size: number;
+      has(member: string): boolean;
+      get(member: string): number | undefined;
+      entries(): Iterable<[string, number]>;
+    };
+
+    const emptySource: ScoredSource = {
+      size: 0,
+      has: () => false,
+      get: () => undefined,
+      entries: () => [],
+    };
+
+    const sources: ScoredSource[] = [];
+    for (const k of keys) {
+      const entry = this.store.get(k);
+      if (!entry || this.isExpired(k, entry)) {
+        this.emitKeyspace('missed', 'missed', k);
+        sources.push(emptySource);
+        continue;
+      }
+      if (entry.data.type === 'zset') {
+        this.recordAccess(entry);
+        const map = (entry.data as ZSetData).memberScores;
+        sources.push(map);
+      } else if (entry.data.type === 'set') {
+        this.recordAccess(entry);
+        const set = entry.data.value as Set<string>;
+        sources.push({
+          size: set.size,
+          has: (m) => set.has(m),
+          get: (m) => (set.has(m) ? 1 : undefined),
+          entries: function* () {
+            for (const m of set) yield [m, 1];
+          },
+        });
+      } else {
+        throw new WrongTypeError();
+      }
+    }
+
+    const applyWeight = (score: number, weight: number): number => {
+      const prod = score * weight;
+      if (Number.isNaN(prod) || Object.is(prod, -0)) return 0;
+      return prod;
+    };
+
+    const combineScore = (a: number, b: number): number => {
+      let out: number;
+      if (aggregate === 'SUM') {
+        out = a + b;
+      } else if (aggregate === 'MIN') {
+        out = a < b ? a : b;
+      } else {
+        out = a > b ? a : b;
+      }
+      if (Number.isNaN(out) || Object.is(out, -0)) return 0;
+      return out;
+    };
+
+    const resultMap = new Map<string, number>();
+    if (mode === 'union') {
+      for (let i = 0; i < sources.length; i++) {
+        const w = weights[i]!;
+        for (const [member, rawScore] of sources[i]!.entries()) {
+          const ws = applyWeight(rawScore, w);
+          const prev = resultMap.get(member);
+          resultMap.set(member, prev === undefined ? ws : combineScore(prev, ws));
+        }
+      }
+    } else if (sources.length > 0 && sources.every((s) => s.size > 0)) {
+      let smallestIdx = 0;
+      for (let i = 1; i < sources.length; i++) {
+        if (sources[i]!.size < sources[smallestIdx]!.size) {
+          smallestIdx = i;
+        }
+      }
+      for (const [candidate] of sources[smallestIdx]!.entries()) {
+        let inAll = true;
+        for (let i = 0; i < sources.length; i++) {
+          if (i !== smallestIdx && !sources[i]!.has(candidate)) {
+            inAll = false;
+            break;
+          }
+        }
+        if (!inAll) continue;
+        let acc = applyWeight(sources[0]!.get(candidate)!, weights[0]!);
+        for (let i = 1; i < sources.length; i++) {
+          acc = combineScore(acc, applyWeight(sources[i]!.get(candidate)!, weights[i]!));
+        }
+        resultMap.set(candidate, acc);
+      }
+    }
+
+    const cmdName = mode === 'union' ? 'ZUNIONSTORE' : 'ZINTERSTORE';
+    const aofArgs: (string | Buffer)[] = [cmdName, dest, keys.length.toString(), ...keys];
+    if (options.weights !== undefined) {
+      aofArgs.push('WEIGHTS', ...options.weights.map((w) => w.toString()));
+    }
+    if (aggregate !== 'SUM') {
+      aofArgs.push('AGGREGATE', aggregate);
+    }
+
+    const destEntry = this.store.get(dest);
+    const destExists = destEntry !== undefined && !this.isExpired(dest, destEntry);
+
+    if (resultMap.size === 0) {
+      if (destExists) {
+        this.deleteInternal(dest, false, false);
+        this.emitKeyspace('generic', 'del', dest);
+      }
+      if (keys.length > 0) {
+        this.logAOF(aofArgs);
+      }
+      return 0;
+    }
+
+    const newSkipList = new SkipList();
+    for (const [member, score] of resultMap.entries()) {
+      newSkipList.insert(member, score);
+    }
+    const newData: ZSetData = {
+      type: 'zset',
+      value: newSkipList,
+      memberScores: resultMap,
+    };
+
+    const prevBytes = this.statsCounters.memoryEstimateBytes;
+    const newKeyTotal = Buffer.byteLength(dest) + 64 + this.calculateDataMemory(newData);
+    const oldKeyTotal =
+      destExists && destEntry
+        ? Buffer.byteLength(dest) + 64 + this.calculateDataMemory(destEntry.data)
+        : 0;
+    const nextBytes = Math.max(0, prevBytes - oldKeyTotal + newKeyTotal);
+    const appliedDelta = nextBytes - prevBytes;
+    this.statsCounters.memoryEstimateBytes = nextBytes;
+
+    try {
+      this.memoryGovernor.evictIfNeeded();
+    } catch (err) {
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes - appliedDelta
+      );
+      throw err;
+    }
+
+    if (destExists && destEntry && destEntry.data.type === 'TSDB-TYPE') {
+      this.unindexTimeSeriesLabels(dest);
+    }
+    if (this.expires.has(dest)) {
+      this.expires.delete(dest);
+      this.removeFromExpiringList(dest);
+    }
+
+    const now = Date.now();
+    this.store.set(dest, {
+      data: newData,
+      expiresAt: null,
+      createdAt: now,
+      updatedAt: now,
+      lastAccessTime: now,
+      lfuCounter: LFU_INIT_VAL,
+      lfuDecayTime: now,
+    });
+
+    this.logAOF(aofArgs);
+    this.emitKeyspace('zset', mode === 'union' ? 'zunionstore' : 'zinterstore', dest);
+    return resultMap.size;
   }
 
   // ==========================================
