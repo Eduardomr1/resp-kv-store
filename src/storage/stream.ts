@@ -7,8 +7,10 @@ import { Buffer } from 'node:buffer';
  * deterministic binary snapshot serialization.
  */
 
-const STREAM_BINARY_VERSION = 1;
+const STREAM_BINARY_VERSION_V1 = 1;
+const STREAM_BINARY_VERSION = 2;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const STRICT_NONNEG_INT_REGEX = /^\d+$/;
 
 export interface StreamId {
   ms: number;
@@ -22,6 +24,14 @@ export interface StreamEntry {
   fields: [string, Buffer][];
 }
 
+export interface StreamInfo {
+  length: number;
+  'last-generated-id': string;
+  'entries-added': number;
+  'first-entry': StreamEntry | null;
+  'last-entry': StreamEntry | null;
+}
+
 export class StreamError extends Error {
   constructor(message: string) {
     super(message);
@@ -32,6 +42,7 @@ export class StreamError extends Error {
 export class RedisStream {
   private entries: StreamEntry[] = [];
   private lastId: StreamId = { ms: 0, seq: 0 };
+  private entriesAdded: number = 0;
 
   constructor() {}
 
@@ -62,12 +73,59 @@ export class RedisStream {
     return { ms, seq };
   }
 
+  /**
+   * Parses a stream entry ID for XDEL / XTRIM MINID.
+   * Accepts both "<ms>-<seq>" and "<ms>" (defaulting seq to 0).
+   */
+  public static parseEntryId(idStr: string): StreamId {
+    if (idStr.length === 0) {
+      throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+    }
+    const dashIdx = idStr.indexOf('-');
+    if (dashIdx === -1) {
+      if (!STRICT_NONNEG_INT_REGEX.test(idStr)) {
+        throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+      }
+      const ms = Number(idStr);
+      if (!Number.isSafeInteger(ms) || ms < 0) {
+        throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+      }
+      return { ms, seq: 0 };
+    }
+    if (idStr.indexOf('-', dashIdx + 1) !== -1) {
+      throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+    }
+    const msPart = idStr.slice(0, dashIdx);
+    const seqPart = idStr.slice(dashIdx + 1);
+    if (!STRICT_NONNEG_INT_REGEX.test(msPart) || !STRICT_NONNEG_INT_REGEX.test(seqPart)) {
+      throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+    }
+    const ms = Number(msPart);
+    const seq = Number(seqPart);
+    if (!Number.isSafeInteger(ms) || !Number.isSafeInteger(seq) || ms < 0 || seq < 0) {
+      throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+    }
+    return { ms, seq };
+  }
+
+  public static estimateEntryBytes(entry: StreamEntry): number {
+    let size = 32;
+    for (const [k, v] of entry.fields) {
+      size += Buffer.byteLength(k) + v.length + 16;
+    }
+    return size;
+  }
+
   public getLastId(): StreamId {
     return { ...this.lastId };
   }
 
   public getLastIdString(): string {
     return RedisStream.formatId(this.lastId);
+  }
+
+  public getEntriesAdded(): number {
+    return this.entriesAdded;
   }
 
   public len(): number {
@@ -134,6 +192,7 @@ export class RedisStream {
 
     this.entries.push(entry);
     this.lastId = targetId;
+    this.entriesAdded++;
 
     if (maxlen !== undefined && maxlen >= 0 && this.entries.length > maxlen) {
       this.trim(maxlen);
@@ -150,6 +209,114 @@ export class RedisStream {
     const toRemove = this.entries.length - maxlen;
     this.entries.splice(0, toRemove);
     return toRemove;
+  }
+
+  /**
+   * Removes entries matching the specified stream IDs and returns the removed StreamEntry objects.
+   * Validates all IDs before mutating. Preserves lastId and entriesAdded.
+   */
+  public removeIds(ids: string[]): StreamEntry[] {
+    const targets = new Set<string>();
+    for (const raw of ids) {
+      const parsed = RedisStream.parseEntryId(raw);
+      targets.add(RedisStream.formatId(parsed));
+    }
+    if (targets.size === 0 || this.entries.length === 0) return [];
+
+    const kept: StreamEntry[] = [];
+    const removed: StreamEntry[] = [];
+    for (const entry of this.entries) {
+      if (targets.has(entry.id)) {
+        removed.push(entry);
+      } else {
+        kept.push(entry);
+      }
+    }
+    if (removed.length > 0) {
+      this.entries = kept;
+    }
+    return removed;
+  }
+
+  /**
+   * XDEL helper returning the count of removed entries.
+   */
+  public del(...ids: string[]): number {
+    return this.removeIds(ids).length;
+  }
+
+  /**
+   * Validates and executes XTRIM MAXLEN or MINID, returning removed entries for memory accounting.
+   * Both exact (=) and approximate (~) modes enforce the exact threshold without over-trimming.
+   */
+  public trimEntries(
+    strategy: 'MAXLEN' | 'MINID',
+    threshold: number | string,
+    _exact: boolean = true
+  ): StreamEntry[] {
+    if (strategy === 'MAXLEN') {
+      let maxlen: number;
+      if (typeof threshold === 'number') {
+        maxlen = threshold;
+      } else {
+        if (!/^[+-]?\d+$/.test(threshold)) {
+          throw new StreamError('ERR value is not an integer or out of range');
+        }
+        maxlen = Number(threshold);
+      }
+      if (!Number.isSafeInteger(maxlen)) {
+        throw new StreamError('ERR value is not an integer or out of range');
+      }
+      if (maxlen < 0) {
+        throw new StreamError('ERR The MAXLEN argument must be >= 0.');
+      }
+      if (this.entries.length <= maxlen) return [];
+      const toRemove = this.entries.length - maxlen;
+      return this.entries.splice(0, toRemove);
+    }
+
+    if (strategy === 'MINID') {
+      const minId = RedisStream.parseEntryId(String(threshold));
+      let lo = 0;
+      let hi = this.entries.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const e = this.entries[mid]!;
+        if (RedisStream.compareIds({ ms: e.ms, seq: e.seq }, minId) < 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      if (lo === 0) return [];
+      return this.entries.splice(0, lo);
+    }
+
+    throw new StreamError('ERR syntax error');
+  }
+
+  /**
+   * XTRIM helper returning the count of trimmed entries.
+   */
+  public trimByStrategy(
+    strategy: 'MAXLEN' | 'MINID',
+    threshold: number | string,
+    exact: boolean = true
+  ): number {
+    return this.trimEntries(strategy, threshold, exact).length;
+  }
+
+  /**
+   * Returns Redis XINFO STREAM metadata for this stream.
+   */
+  public info(): StreamInfo {
+    return {
+      length: this.entries.length,
+      'last-generated-id': this.getLastIdString(),
+      'entries-added': this.entriesAdded,
+      'first-entry': this.entries.length > 0 ? this.entries[0]! : null,
+      'last-entry': this.entries.length > 0 ? this.entries[this.entries.length - 1]! : null,
+    };
   }
 
   /**
@@ -256,13 +423,14 @@ export class RedisStream {
   }
 
   /**
-   * Serializes the complete stream state (exact lastId and all binary entries)
+   * Serializes the complete stream state (exact lastId, entriesAdded, and all binary entries)
    * into a deterministic versioned binary Buffer for RDB snapshots / DUMP.
    *
-   * Layout:
-   * - version: uint8 (1)
+   * Layout (v2):
+   * - version: uint8 (2)
    * - lastId.ms: uint64 LE
    * - lastId.seq: uint64 LE
+   * - entriesAdded: uint64 LE
    * - entryCount: uint32 LE
    * - entries[entryCount]:
    *   - ms: uint64 LE
@@ -274,11 +442,12 @@ export class RedisStream {
    */
   public toBinary(): Buffer {
     const chunks: Buffer[] = [];
-    const header = Buffer.allocUnsafe(21);
+    const header = Buffer.allocUnsafe(29);
     header[0] = STREAM_BINARY_VERSION;
     header.writeBigUInt64LE(BigInt(this.lastId.ms), 1);
     header.writeBigUInt64LE(BigInt(this.lastId.seq), 9);
-    header.writeUInt32LE(this.entries.length, 17);
+    header.writeBigUInt64LE(BigInt(this.entriesAdded), 17);
+    header.writeUInt32LE(this.entries.length, 25);
     chunks.push(header);
 
     for (const entry of this.entries) {
@@ -302,7 +471,7 @@ export class RedisStream {
   }
 
   /**
-   * Reconstructs a RedisStream from its deterministic binary snapshot.
+   * Reconstructs a RedisStream from its deterministic binary snapshot (supports v1 and v2).
    * Enforces strict framing bounds, monotonicity invariants, and no trailing garbage.
    */
   public static fromBinary(buf: Buffer): RedisStream {
@@ -311,7 +480,7 @@ export class RedisStream {
     }
 
     const version = buf[0];
-    if (version !== STREAM_BINARY_VERSION) {
+    if (version !== STREAM_BINARY_VERSION_V1 && version !== STREAM_BINARY_VERSION) {
       throw new StreamError(`Unsupported stream binary version: ${version}`);
     }
 
@@ -322,9 +491,30 @@ export class RedisStream {
     }
 
     const lastId: StreamId = { ms: Number(lastMsBig), seq: Number(lastSeqBig) };
-    const entryCount = buf.readUInt32LE(17);
+    let entryCount: number;
+    let entriesAdded: number;
+    let offset: number;
 
-    let offset = 21;
+    if (version === STREAM_BINARY_VERSION) {
+      if (buf.length < 29) {
+        throw new StreamError('Invalid stream binary payload: buffer too short');
+      }
+      const entriesAddedBig = buf.readBigUInt64LE(17);
+      if (entriesAddedBig > MAX_SAFE_BIGINT) {
+        throw new StreamError('Invalid stream binary payload: entriesAdded out of safe integer range');
+      }
+      entriesAdded = Number(entriesAddedBig);
+      entryCount = buf.readUInt32LE(25);
+      if (entriesAdded < entryCount) {
+        throw new StreamError('Invalid stream binary payload: entriesAdded smaller than entryCount');
+      }
+      offset = 29;
+    } else {
+      entryCount = buf.readUInt32LE(17);
+      entriesAdded = entryCount;
+      offset = 21;
+    }
+
     // Each entry requires at least 20 bytes (ms + seq + fieldCount)
     if (BigInt(buf.length - offset) < BigInt(entryCount) * 20n) {
       throw new StreamError('Invalid stream binary payload: truncated entry table');
@@ -402,6 +592,7 @@ export class RedisStream {
     }
 
     stream.lastId = lastId;
+    stream.entriesAdded = entriesAdded;
     return stream;
   }
 }

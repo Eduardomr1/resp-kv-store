@@ -1,5 +1,5 @@
 import { SkipList, parseScoreBound, parseLexBound, type ScoreRangeOptions } from './skiplist.ts';
-import { RedisStream, type StreamEntry } from './stream.ts';
+import { RedisStream, type StreamEntry, type StreamInfo } from './stream.ts';
 import { BitmapHelper, type BitfieldOp } from './bitmap.ts';
 import { HyperLogLog } from './hll.ts';
 import { AOFManager } from './aof.ts';
@@ -3066,6 +3066,108 @@ export class StorageEngine {
       }
     }
     return results;
+  }
+
+  public xdel(key: string, ...ids: string[]): number {
+    const entry = this.store.get(key);
+    const exists = entry !== undefined && !this.isExpired(key, entry);
+    if (exists && entry!.data.type !== 'stream') {
+      throw new WrongTypeError();
+    }
+    // Validate all IDs upfront so invalid syntax is always rejected atomically
+    for (const id of ids) {
+      RedisStream.parseEntryId(id);
+    }
+    if (!exists || ids.length === 0) {
+      return 0;
+    }
+
+    const stream = entry!.data.value as RedisStream;
+    const removed = stream.removeIds(ids);
+
+    if (removed.length > 0) {
+      let reclaimed = 0;
+      for (const item of removed) {
+        reclaimed += RedisStream.estimateEntryBytes(item);
+      }
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes - reclaimed
+      );
+      entry!.updatedAt = Date.now();
+      this.recordAccess(entry!);
+      this.logAOF(['XDEL', key, ...ids]);
+      this.emitKeyspace('module', 'xdel', key);
+    }
+
+    return removed.length;
+  }
+
+  public xtrim(
+    key: string,
+    strategy: StreamTrimStrategy,
+    threshold: number | string,
+    exact: boolean = true
+  ): number {
+    const entry = this.store.get(key);
+    const exists = entry !== undefined && !this.isExpired(key, entry);
+    if (exists && entry!.data.type !== 'stream') {
+      throw new WrongTypeError();
+    }
+
+    if (strategy === 'MAXLEN') {
+      const maxlen = typeof threshold === 'number' ? threshold : Number(threshold);
+      if (
+        (typeof threshold === 'string' && !/^[+-]?\d+$/.test(threshold)) ||
+        !Number.isSafeInteger(maxlen)
+      ) {
+        throw new Error('ERR value is not an integer or out of range');
+      }
+      if (maxlen < 0) {
+        throw new Error('ERR The MAXLEN argument must be >= 0.');
+      }
+    } else if (strategy === 'MINID') {
+      RedisStream.parseEntryId(String(threshold));
+    } else {
+      throw new Error('ERR syntax error');
+    }
+
+    if (!exists) {
+      return 0;
+    }
+
+    const stream = entry!.data.value as RedisStream;
+    const removed = stream.trimEntries(strategy, threshold, exact);
+
+    if (removed.length > 0) {
+      let reclaimed = 0;
+      for (const item of removed) {
+        reclaimed += RedisStream.estimateEntryBytes(item);
+      }
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes - reclaimed
+      );
+      entry!.updatedAt = Date.now();
+      this.recordAccess(entry!);
+      this.logAOF(['XTRIM', key, strategy, exact ? '=' : '~', String(threshold)]);
+      this.emitKeyspace('module', 'xtrim', key);
+    }
+
+    return removed.length;
+  }
+
+  public xinfoStream(key: string): StreamInfo {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      throw new Error('ERR no such key');
+    }
+    if (entry.data.type !== 'stream') {
+      throw new WrongTypeError();
+    }
+    this.recordAccess(entry);
+    return (entry.data.value as RedisStream).info();
   }
 
   // ==========================================
