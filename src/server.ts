@@ -389,7 +389,7 @@ export class TCPServer {
   private static parseIntercardArgs(
     args: any[],
     cmdName: string,
-  ): { keys: string[]; limit: number } | string {
+  ): { keys: string[]; limit: number } | Buffer {
     if (args.length < 3) {
       return RESPSerializer.encodeError(`wrong number of arguments for '${cmdName}' command`);
     }
@@ -1840,7 +1840,7 @@ export class TCPServer {
 
         case 'SINTERCARD': {
           const parsed = TCPServer.parseIntercardArgs(args, 'sintercard');
-          if (typeof parsed === 'string') return parsed;
+          if (Buffer.isBuffer(parsed)) return parsed;
           return RESPSerializer.encodeInteger(this.engine.sintercard(parsed.keys, parsed.limit));
         }
 
@@ -1984,7 +1984,7 @@ export class TCPServer {
 
         case 'ZINTERCARD': {
           const parsed = TCPServer.parseIntercardArgs(args, 'zintercard');
-          if (typeof parsed === 'string') return parsed;
+          if (Buffer.isBuffer(parsed)) return parsed;
           return RESPSerializer.encodeInteger(this.engine.zintercard(parsed.keys, parsed.limit));
         }
 
