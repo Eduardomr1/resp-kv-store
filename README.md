@@ -85,7 +85,7 @@ Engineered with **Systems & Backend Core Engineering** standards: full binary sa
   - **Hashes**: `Map<string, Buffer>` with byte-level field manipulation.
   - **Lists**: `Buffer[]` supporting head/tail operations and blocking queues.
   - **Sets**: `Set<string>` with strict uniqueness and $O(1)$ cardinality.
-  - **Sorted Sets (ZSet)**: Probabilistic **SkipList** ($p=0.25$, max height 16 levels) with rank indexing, deterministic lexicographical tie-breaking, and $O(\log N)$ reverse member lookup.
+  - **Sorted Sets (ZSet)**: Probabilistic **SkipList** ($p=0.25$, max height 16 levels) with rank indexing, deterministic lexicographical tie-breaking (`ZLEXCOUNT`, `ZRANGEBYLEX`), range deletions (`ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`), set algebra (`ZUNIONSTORE`, `ZINTERSTORE` with `WEIGHTS` and `AGGREGATE SUM|MIN|MAX`), and $O(\log N)$ reverse member lookup.
 - Strict type checking returning protocol error `-WRONGTYPE Operation against a key holding the wrong kind of value`.
 
 ### 4. Lifecycle & Dual-Layer TTL Engine
@@ -149,7 +149,7 @@ Engineered with **Systems & Backend Core Engineering** standards: full binary sa
 - Immutable log keyed by monotonic timestamps (`<msTime>-<seqNumber>`).
 - Insertion and ID generation (`XADD key [MAXLEN count] ID field value ...`) with `*` auto-generation and strict ordering validation.
 - Inclusive range queries (`XRANGE`, `XREVRANGE`) with `-` / `+` wildcards and `COUNT` pagination.
-- Length inspection (`XLEN`) and adaptive trimming (`MAXLEN`).
+- Length inspection (`XLEN`), targeted deletion (`XDEL`), explicit trimming (`XTRIM key MAXLEN|MINID [= | ~] threshold`), and stream introspection (`XINFO STREAM key`).
 - Asynchronous reactive streaming (`XREAD [COUNT count] [BLOCK ms] STREAMS key id`):
   - Reading events newer than an ID (`$`).
   - Non-blocking TCP socket suspension when no events are available, with immediate reactive dispatch when a producer runs `XADD`.
@@ -610,8 +610,10 @@ npm test
 32. `tests/list_ext.test.ts`: List extensions (`LPOS` with `RANK`/`COUNT`/`MAXLEN`, `LINSERT`, `LPUSHX`, `RPUSHX`, `LREM`) covering binary safety, OOM rollback, `WrongTypeError`, keyspace notifications, AOF replay/compaction, `WATCH` OCC, ACL enforcement, and live TCP.
 33. `tests/strings_hash_ext.test.ts`: String & Hash extensions (`SETNX`, `SETEX`, `PSETEX`, `GETRANGE`, `SETRANGE`, `INCRBYFLOAT`, `HINCRBYFLOAT`) covering binary Buffer slicing/zero-padding, finite float validation & precision, TTL preservation, keyspace notifications, AOF replay/compaction, `WATCH` OCC, ACL enforcement, and live TCP.
 34. `tests/set_zset_ext.test.ts`: Set & Sorted Set extensions (`SINTERCARD`, `ZMSCORE`, `ZINTERCARD`, `ZRANDMEMBER` with `LIMIT` and `WITHSCORES`) covering `StorageEngine` unit behavior, `WrongTypeError`, ACL enforcement, and live TCP integration.
+35. `tests/zset_ext.test.ts`: Sorted Set lex/range-delete/algebra extensions (`ZLEXCOUNT`, `ZRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZUNIONSTORE`, `ZINTERSTORE` with `WEIGHTS`/`AGGREGATE`), AOF replay, ACL permissions, and live TCP integration.
+36. `tests/stream_ext.test.ts`: Stream extensions (`XDEL`, `XTRIM` with `MAXLEN`/`MINID`, and `XINFO STREAM`), AOF replay, ACL enforcement, and live TCP integration.
 
-**Test execution result**: `276 pass, 0 fail (100% passing)`.
+**Test execution result**: `282 pass, 0 fail (100% passing)`.
 
 ---
 
