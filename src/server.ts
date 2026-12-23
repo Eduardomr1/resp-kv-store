@@ -5,7 +5,13 @@ import { RESPSerializer, RESP_CONSTANTS } from './resp/serializer.ts';
 import type { RESPValue } from './resp/types.ts';
 import { StorageEngine } from './storage/engine.ts';
 import { BitmapHelper, type BitfieldOp, type BitfieldOverflowMode } from './storage/bitmap.ts';
-import { WrongTypeError, type SetOptions, type GetExOptions, type RestoreOptions } from './storage/types.ts';
+import {
+  WrongTypeError,
+  type SetOptions,
+  type GetExOptions,
+  type RestoreOptions,
+  type LPosOptions,
+} from './storage/types.ts';
 import type { StreamEntry } from './storage/stream.ts';
 import {
   parseDuplicatePolicy,
@@ -73,6 +79,7 @@ export class TCPServer {
   private isRunning: boolean = false;
   private lastCommandMutated: boolean = false;
   private lastMutatedKeys: string[] | null = null;
+  private lastTimeUs: bigint = 0n;
 
   constructor(options: ServerOptions = {}) {
     this.port = options.port ?? 6379;
@@ -279,9 +286,11 @@ export class TCPServer {
   }
 
   private static readonly WRITE_COMMANDS = new Set([
-    'SET', 'MSET', 'MSETNX', 'INCR', 'INCRBY', 'DECR', 'DECRBY', 'APPEND', 'GETDEL', 'GETEX',
-    'DEL', 'HSET', 'HSETNX', 'HINCRBY', 'HDEL',
-    'LPUSH', 'RPUSH', 'LPOP', 'RPOP', 'LSET', 'LTRIM', 'LMOVE',
+    'SET', 'SETNX', 'SETEX', 'PSETEX', 'SETRANGE', 'MSET', 'MSETNX',
+    'INCR', 'INCRBY', 'INCRBYFLOAT', 'DECR', 'DECRBY', 'APPEND', 'GETDEL', 'GETEX',
+    'DEL', 'UNLINK', 'RENAME', 'RENAMENX', 'COPY',
+    'HSET', 'HSETNX', 'HINCRBY', 'HINCRBYFLOAT', 'HDEL',
+    'LPUSH', 'LPUSHX', 'RPUSH', 'RPUSHX', 'LPOP', 'RPOP', 'LSET', 'LTRIM', 'LMOVE', 'LINSERT', 'LREM',
     'SADD', 'SREM', 'SPOP', 'SMOVE', 'SUNIONSTORE', 'SINTERSTORE', 'SDIFFSTORE',
     'ZADD', 'ZINCRBY', 'ZREM', 'ZPOPMIN', 'ZPOPMAX', 'ZMPOP',
     'EXPIRE', 'PEXPIRE', 'EXPIREAT', 'PEXPIREAT', 'PERSIST',
@@ -590,10 +599,19 @@ export class TCPServer {
       }
       return;
     }
-    if (commandName === 'DEL' || commandName === 'EXISTS') {
+    if (commandName === 'DEL' || commandName === 'UNLINK' || commandName === 'EXISTS') {
       for (let i = 1; i < args.length; i++) {
         this.transactions.touchKey((args[i] as any).value.toString('utf8'));
       }
+      return;
+    }
+    if ((commandName === 'RENAME' || commandName === 'RENAMENX') && args.length >= 3) {
+      this.transactions.touchKey((args[1] as any).value.toString('utf8'));
+      this.transactions.touchKey((args[2] as any).value.toString('utf8'));
+      return;
+    }
+    if (commandName === 'COPY' && args.length >= 3) {
+      this.transactions.touchKey((args[2] as any).value.toString('utf8'));
       return;
     }
     if (commandName === 'MSET' || commandName === 'MSETNX') {
@@ -752,6 +770,22 @@ export class TCPServer {
             return RESPSerializer.encodeError("wrong number of arguments for 'echo' command");
           }
           return RESPSerializer.encodeBulkString(args[1].value);
+        }
+
+        case 'TIME': {
+          if (args.length !== 1) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'time' command");
+          }
+          const wallMs = BigInt(Date.now());
+          const subUs = (process.hrtime.bigint() / 1000n) % 1000n;
+          let totalUs = wallMs * 1000n + subUs;
+          if (totalUs < this.lastTimeUs && this.lastTimeUs - totalUs < 1000n) {
+            totalUs = this.lastTimeUs;
+          }
+          this.lastTimeUs = totalUs;
+          const unixSeconds = (totalUs / 1_000_000n).toString();
+          const microSeconds = (totalUs % 1_000_000n).toString();
+          return RESPSerializer.encodeArray([unixSeconds, microSeconds]);
         }
 
         case 'TYPE': {
@@ -1088,6 +1122,115 @@ export class TCPServer {
           return RESPSerializer.encodeBulkString(val);
         }
 
+        case 'SETNX': {
+          if (args.length !== 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'setnx' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const val = (args[2] as any).value;
+          const ok = this.engine.setnx(key, val);
+          this.lastCommandMutated = ok;
+          return RESPSerializer.encodeInteger(ok ? 1 : 0);
+        }
+
+        case 'SETEX': {
+          if (args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'setex' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const sec = TCPServer.parseStrictInt((args[2] as any).value.toString('utf8'));
+          if (sec === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('value is not an integer or out of range');
+          }
+          if (sec <= 0) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("invalid expire time in 'setex' command");
+          }
+          const val = (args[3] as any).value;
+          this.engine.setex(key, sec, val);
+          return RESP_CONSTANTS.OK;
+        }
+
+        case 'PSETEX': {
+          if (args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'psetex' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const ms = TCPServer.parseStrictInt((args[2] as any).value.toString('utf8'));
+          if (ms === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('value is not an integer or out of range');
+          }
+          if (ms <= 0) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("invalid expire time in 'psetex' command");
+          }
+          const val = (args[3] as any).value;
+          this.engine.psetex(key, ms, val);
+          return RESP_CONSTANTS.OK;
+        }
+
+        case 'GETRANGE': {
+          if (args.length !== 4) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'getrange' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const start = TCPServer.parseStrictInt((args[2] as any).value.toString('utf8'));
+          const end = TCPServer.parseStrictInt((args[3] as any).value.toString('utf8'));
+          if (start === null || end === null) {
+            return RESPSerializer.encodeError('value is not an integer or out of range');
+          }
+          return RESPSerializer.encodeBulkString(this.engine.getrange(key, start, end));
+        }
+
+        case 'SETRANGE': {
+          if (args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'setrange' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const offset = TCPServer.parseStrictInt((args[2] as any).value.toString('utf8'));
+          if (offset === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('value is not an integer or out of range');
+          }
+          if (offset < 0) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('offset is out of range');
+          }
+          const valBuf = (args[3] as any).value as Buffer;
+          try {
+            const len = this.engine.setrange(key, offset, valBuf);
+            this.lastCommandMutated = valBuf.length > 0;
+            return RESPSerializer.encodeInteger(len);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'INCRBYFLOAT': {
+          if (args.length !== 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'incrbyfloat' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const rawInc = (args[2] as any).value.toString('utf8');
+          try {
+            const next = this.engine.incrbyfloat(key, rawInc);
+            return RESPSerializer.encodeBulkString(next);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
         // =======================
         // HASH OPERATIONS
         // =======================
@@ -1200,6 +1343,24 @@ export class TCPServer {
             const inc = (args[3] as any).value.toString('utf8');
             const next = this.engine.hincrby(key, field, inc);
             return RESPSerializer.encodeInteger(next);
+          } catch (err: any) {
+            if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'HINCRBYFLOAT': {
+          if (args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'hincrbyfloat' command");
+          }
+          try {
+            const key = (args[1] as any).value.toString('utf8');
+            const field = (args[2] as any).value.toString('utf8');
+            const inc = (args[3] as any).value.toString('utf8');
+            const next = this.engine.hincrbyfloat(key, field, inc);
+            return RESPSerializer.encodeBulkString(next);
           } catch (err: any) {
             if (err instanceof WrongTypeError || err instanceof OOMError) throw err;
             this.lastCommandMutated = false;
@@ -1478,6 +1639,108 @@ export class TCPServer {
           }
           this.lastMutatedKeys = source === destination ? [source] : [source, destination];
           return RESPSerializer.encodeBulkString(moved);
+        }
+
+        case 'LPUSHX': {
+          if (args.length < 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'lpushx' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const values = args.slice(2).map((a: any) => a.value);
+          const newLen = this.engine.lpushx(key, ...values);
+          this.lastCommandMutated = newLen > 0;
+          return RESPSerializer.encodeInteger(newLen);
+        }
+
+        case 'RPUSHX': {
+          if (args.length < 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'rpushx' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const values = args.slice(2).map((a: any) => a.value);
+          const newLen = this.engine.rpushx(key, ...values);
+          this.lastCommandMutated = newLen > 0;
+          return RESPSerializer.encodeInteger(newLen);
+        }
+
+        case 'LINSERT': {
+          if (args.length !== 5) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'linsert' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const pos = (args[2] as any).value.toString('utf8').toUpperCase();
+          if (pos !== 'BEFORE' && pos !== 'AFTER') {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('syntax error');
+          }
+          const pivot = (args[3] as any).value;
+          const element = (args[4] as any).value;
+          const newLen = this.engine.linsert(key, pos, pivot, element);
+          this.lastCommandMutated = newLen > 0;
+          return RESPSerializer.encodeInteger(newLen);
+        }
+
+        case 'LREM': {
+          if (args.length !== 4) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'lrem' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const count = TCPServer.parseStrictInt((args[2] as any).value.toString('utf8'));
+          if (count === null) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError('value is not an integer or out of range');
+          }
+          const element = (args[3] as any).value;
+          const removed = this.engine.lrem(key, count, element);
+          this.lastCommandMutated = removed > 0;
+          return RESPSerializer.encodeInteger(removed);
+        }
+
+        case 'LPOS': {
+          if (args.length < 3) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'lpos' command");
+          }
+          const key = (args[1] as any).value.toString('utf8');
+          const element = (args[2] as any).value;
+          const opts: LPosOptions = {};
+
+          for (let i = 3; i < args.length; i++) {
+            const opt = (args[i] as any).value.toString('utf8').toUpperCase();
+            if (opt === 'RANK') {
+              if (i + 1 >= args.length) return RESPSerializer.encodeError('syntax error');
+              const rank = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+              if (rank === null) return RESPSerializer.encodeError('value is not an integer or out of range');
+              if (rank === 0) {
+                return RESPSerializer.encodeError(
+                  "RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list"
+                );
+              }
+              opts.rank = rank;
+            } else if (opt === 'COUNT') {
+              if (i + 1 >= args.length) return RESPSerializer.encodeError('syntax error');
+              const count = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+              if (count === null) return RESPSerializer.encodeError('value is not an integer or out of range');
+              if (count < 0) return RESPSerializer.encodeError("COUNT can't be negative");
+              opts.count = count;
+            } else if (opt === 'MAXLEN') {
+              if (i + 1 >= args.length) return RESPSerializer.encodeError('syntax error');
+              const maxlen = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+              if (maxlen === null) return RESPSerializer.encodeError('value is not an integer or out of range');
+              if (maxlen < 0) return RESPSerializer.encodeError("MAXLEN can't be negative");
+              opts.maxlen = maxlen;
+            } else {
+              return RESPSerializer.encodeError('syntax error');
+            }
+          }
+
+          const res = this.engine.lpos(key, element, opts);
+          if (Array.isArray(res)) return RESPSerializer.encodeArray(res);
+          if (res === null) return RESP_CONSTANTS.NULL_BULK;
+          return RESPSerializer.encodeInteger(res);
         }
 
         // =======================
@@ -4184,6 +4447,121 @@ export class TCPServer {
           if (args.length < 2) return RESPSerializer.encodeError("wrong number of arguments for 'del' command");
           const keys = args.slice(1).map((a: any) => a.value.toString('utf8'));
           return RESPSerializer.encodeInteger(this.engine.del(...keys));
+        }
+
+        case 'UNLINK': {
+          if (args.length < 2) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'unlink' command");
+          }
+          const keys = args.slice(1).map((a: any) => a.value.toString('utf8'));
+          const existingBefore = keys.filter((k) => this.engine.getEntry(k) !== undefined);
+          const unlinked = this.engine.unlink(...keys);
+          this.lastCommandMutated = unlinked > 0;
+          if (unlinked > 0) {
+            this.lastMutatedKeys = existingBefore;
+          }
+          return RESPSerializer.encodeInteger(unlinked);
+        }
+
+        case 'TOUCH': {
+          if (args.length < 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'touch' command");
+          }
+          const keys = args.slice(1).map((a: any) => a.value.toString('utf8'));
+          return RESPSerializer.encodeInteger(this.engine.touch(...keys));
+        }
+
+        case 'RANDOMKEY': {
+          if (args.length !== 1) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'randomkey' command");
+          }
+          const key = this.engine.randomkey();
+          return key === null ? RESP_CONSTANTS.NULL_BULK : RESPSerializer.encodeBulkString(key);
+        }
+
+        case 'RENAME': {
+          if (args.length !== 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'rename' command");
+          }
+          const source = (args[1] as any).value.toString('utf8');
+          const destination = (args[2] as any).value.toString('utf8');
+          try {
+            this.engine.rename(source, destination);
+            if (source === destination) {
+              this.lastCommandMutated = false;
+            } else {
+              this.lastMutatedKeys = [source, destination];
+            }
+            return RESP_CONSTANTS.OK;
+          } catch (err: any) {
+            if (err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'RENAMENX': {
+          if (args.length !== 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'renamenx' command");
+          }
+          const source = (args[1] as any).value.toString('utf8');
+          const destination = (args[2] as any).value.toString('utf8');
+          try {
+            const renamed = this.engine.renamenx(source, destination);
+            this.lastCommandMutated = renamed;
+            if (renamed) {
+              this.lastMutatedKeys = [source, destination];
+            }
+            return RESPSerializer.encodeInteger(renamed ? 1 : 0);
+          } catch (err: any) {
+            if (err instanceof OOMError) throw err;
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError(err.message);
+          }
+        }
+
+        case 'COPY': {
+          if (args.length < 3) {
+            this.lastCommandMutated = false;
+            return RESPSerializer.encodeError("wrong number of arguments for 'copy' command");
+          }
+          const source = (args[1] as any).value.toString('utf8');
+          const destination = (args[2] as any).value.toString('utf8');
+          let replace = false;
+
+          for (let i = 3; i < args.length; i++) {
+            const opt = (args[i] as any).value.toString('utf8').toUpperCase();
+            if (opt === 'REPLACE') {
+              replace = true;
+            } else if (opt === 'DB') {
+              if (i + 1 >= args.length) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('syntax error');
+              }
+              const dbIdx = TCPServer.parseStrictInt((args[++i] as any).value.toString('utf8'));
+              if (dbIdx === null) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('value is not an integer or out of range');
+              }
+              if (dbIdx !== 0) {
+                this.lastCommandMutated = false;
+                return RESPSerializer.encodeError('DB index is out of range');
+              }
+            } else {
+              this.lastCommandMutated = false;
+              return RESPSerializer.encodeError('syntax error');
+            }
+          }
+
+          const copied = this.engine.copy(source, destination, replace);
+          this.lastCommandMutated = copied && source !== destination;
+          if (this.lastCommandMutated) {
+            this.lastMutatedKeys = [destination];
+          }
+          return RESPSerializer.encodeInteger(copied ? 1 : 0);
         }
 
         case 'EXISTS': {
