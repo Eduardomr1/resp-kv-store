@@ -32,10 +32,134 @@ export interface StreamInfo {
   'last-entry': StreamEntry | null;
 }
 
+export interface StreamPendingEntry {
+  id: string;
+  ms: number;
+  seq: number;
+  consumer: string;
+  deliveryTime: number;
+  deliveryCount: number;
+}
+
+export interface StreamConsumer {
+  name: string;
+  seenTime: number;
+  activeTime: number | null;
+  pending: Map<string, StreamPendingEntry>;
+}
+
+export interface StreamConsumerGroup {
+  name: string;
+  lastDeliveredId: StreamId;
+  entriesRead: number | null;
+  pel: Map<string, StreamPendingEntry>;
+  consumers: Map<string, StreamConsumer>;
+}
+
+export interface StreamGroupInfo {
+  name: string;
+  consumers: number;
+  pending: number;
+  'last-delivered-id': string;
+  'entries-read': number | null;
+  lag: number | null;
+}
+
+export interface StreamConsumerInfo {
+  name: string;
+  pending: number;
+  idle: number;
+  inactive: number;
+}
+
+export interface StreamPendingConsumerSummary {
+  name: string;
+  count: number;
+}
+
+export interface StreamPendingSummary {
+  count: number;
+  minId: string | null;
+  maxId: string | null;
+  consumers: StreamPendingConsumerSummary[];
+}
+
+export interface StreamPendingDetail {
+  id: string;
+  consumer: string;
+  idleMs: number;
+  deliveryCount: number;
+}
+
+export interface StreamPendingRangeOptions {
+  minIdleTime?: number;
+  start: string;
+  end: string;
+  count: number;
+  consumer?: string;
+  now?: number;
+}
+
+export interface StreamGroupReadEntry {
+  id: string;
+  ms: number;
+  seq: number;
+  fields: [string, Buffer][] | null;
+}
+
+export interface StreamReadGroupOptions {
+  count?: number;
+  noAck?: boolean;
+  now?: number;
+}
+
+export interface StreamClaimOptions {
+  idle?: number;
+  time?: number;
+  retryCount?: number;
+  force?: boolean;
+  justId?: boolean;
+  now?: number;
+}
+
+export type StreamClaimResult =
+  | { justId: true; ids: string[] }
+  | { justId: false; entries: StreamEntry[] };
+
+export interface StreamRangeBound {
+  id: StreamId;
+  exclusive: boolean;
+}
+
+export type StreamErrorCode = 'ERR' | 'BUSYGROUP' | 'NOGROUP';
+
 export class StreamError extends Error {
-  constructor(message: string) {
+  public readonly code: StreamErrorCode;
+
+  constructor(message: string, code: StreamErrorCode = 'ERR') {
     super(message);
     this.name = 'StreamError';
+    this.code = code;
+  }
+
+  public static busyGroup(): StreamError {
+    return new StreamError('BUSYGROUP Consumer Group name already exists', 'BUSYGROUP');
+  }
+
+  public static noGroup(groupName: string, key?: string, context?: string): StreamError {
+    if (context && key !== undefined) {
+      return new StreamError(
+        `NOGROUP No such key '${key}' or consumer group '${groupName}' in ${context}`,
+        'NOGROUP'
+      );
+    }
+    if (key !== undefined) {
+      return new StreamError(
+        `NOGROUP No such consumer group '${groupName}' for key name '${key}'`,
+        'NOGROUP'
+      );
+    }
+    return new StreamError(`NOGROUP No such consumer group '${groupName}'`, 'NOGROUP');
   }
 }
 
@@ -106,6 +230,66 @@ export class RedisStream {
       throw new StreamError('ERR Invalid stream ID specified as stream command argument');
     }
     return { ms, seq };
+  }
+
+  /**
+   * Parses a stream group ID for XGROUP CREATE / XGROUP SETID.
+   * Accepts '$', '0', '<ms>', or '<ms>-<seq>'.
+   */
+  public static parseGroupId(idStr: string, lastId: StreamId): StreamId {
+    if (idStr === '$') {
+      return { ms: lastId.ms, seq: lastId.seq };
+    }
+    return RedisStream.parseEntryId(idStr);
+  }
+
+  /**
+   * Validates that `val` is a finite safe non-negative integer.
+   */
+  public static assertNonNegativeInt(
+    val: number,
+    message: string = 'ERR value is not an integer or out of range'
+  ): number {
+    if (!Number.isSafeInteger(val) || val < 0) {
+      throw new StreamError(message);
+    }
+    return val;
+  }
+
+  /**
+   * Parses an inclusive or exclusive ('(' prefix) boundary ID for XRANGE / XPENDING.
+   */
+  public static parseRangeBound(boundary: string, isEnd: boolean): StreamRangeBound {
+    if (boundary.startsWith('(')) {
+      const inner = boundary.slice(1);
+      if (inner === '-' || inner === '+' || inner.length === 0) {
+        throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+      }
+      if (!inner.includes('-')) {
+        if (!STRICT_NONNEG_INT_REGEX.test(inner)) {
+          throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+        }
+        const ms = Number(inner);
+        if (!Number.isSafeInteger(ms) || ms < 0) {
+          throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+        }
+        return { id: { ms, seq: isEnd ? Infinity : 0 }, exclusive: true };
+      }
+      return { id: RedisStream.parseEntryId(inner), exclusive: true };
+    }
+    if (boundary === '-') return { id: { ms: 0, seq: 0 }, exclusive: false };
+    if (boundary === '+') return { id: { ms: Infinity, seq: Infinity }, exclusive: false };
+    if (!boundary.includes('-')) {
+      if (!STRICT_NONNEG_INT_REGEX.test(boundary)) {
+        throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+      }
+      const ms = Number(boundary);
+      if (!Number.isSafeInteger(ms) || ms < 0) {
+        throw new StreamError('ERR Invalid stream ID specified as stream command argument');
+      }
+      return { id: { ms, seq: isEnd ? Infinity : 0 }, exclusive: false };
+    }
+    return { id: RedisStream.parseId(boundary), exclusive: false };
   }
 
   public static estimateEntryBytes(entry: StreamEntry): number {
