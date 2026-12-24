@@ -374,7 +374,7 @@ export class RedisStream {
     return { consumer, created: true };
   }
 
-  private countEntriesUpTo(id: StreamId): number {
+  private findFirstIndexAfter(id: StreamId): number {
     let lo = 0;
     let hi = this.entries.length;
     while (lo < hi) {
@@ -389,6 +389,47 @@ export class RedisStream {
     return lo;
   }
 
+  private findEntryById(targetId: StreamId): StreamEntry | null {
+    let lo = 0;
+    let hi = this.entries.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const entry = this.entries[mid]!;
+      const cmp = RedisStream.compareIds({ ms: entry.ms, seq: entry.seq }, targetId);
+      if (cmp === 0) return entry;
+      if (cmp < 0) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return null;
+  }
+
+  private static isWithinRange(
+    id: StreamId,
+    start: StreamRangeBound,
+    end: StreamRangeBound
+  ): boolean {
+    const cmpStart = RedisStream.compareIds(id, start.id);
+    if (start.exclusive ? cmpStart <= 0 : cmpStart < 0) return false;
+    const cmpEnd = RedisStream.compareIds(id, end.id);
+    if (end.exclusive ? cmpEnd >= 0 : cmpEnd > 0) return false;
+    return true;
+  }
+
+  private transferPelOwnership(
+    group: StreamConsumerGroup,
+    pe: StreamPendingEntry,
+    targetConsumerName: string,
+    now: number
+  ): StreamConsumer {
+    if (pe.consumer !== targetConsumerName) {
+      group.consumers.get(pe.consumer)?.pending.delete(pe.id);
+      pe.consumer = targetConsumerName;
+    }
+    const { consumer } = this.getOrCreateConsumer(group, targetConsumerName, now);
+    consumer.pending.set(pe.id, pe);
+    return consumer;
+  }
+
   protected computeEntriesRead(id: StreamId, explicitEntriesRead?: number | null): number | null {
     if (explicitEntriesRead !== undefined) {
       if (explicitEntriesRead !== null) {
@@ -399,7 +440,7 @@ export class RedisStream {
     if (id.ms === 0 && id.seq === 0) return 0;
     if (RedisStream.compareIds(id, this.lastId) >= 0) return this.entriesAdded;
     if (this.entriesAdded === this.entries.length) {
-      return this.countEntriesUpTo(id);
+      return this.findFirstIndexAfter(id);
     }
     return null;
   }
@@ -766,6 +807,355 @@ export class RedisStream {
     consumer.pending.clear();
     group.consumers.delete(consumerName);
     return pendingCount;
+  }
+
+  /**
+   * XREADGROUP GROUP <group> <consumer> [COUNT count] [NOACK] STREAMS <key> <id>
+   * - id === '>': delivers unread entries (> group.lastDeliveredId), advances lastDeliveredId,
+   *   and inserts into PEL unless NOACK is true.
+   * - id !== '>': reads from the consumer's own PEL (> id) without incrementing deliveryCount.
+   */
+  public readGroup(
+    groupName: string,
+    consumerName: string,
+    idSpec: string,
+    options: StreamReadGroupOptions = {},
+    key?: string
+  ): StreamGroupReadEntry[] {
+    const group = this.requireGroup(groupName, key, 'XREADGROUP');
+    const now = options.now ?? Date.now();
+    if (options.count !== undefined) {
+      RedisStream.assertNonNegativeInt(options.count);
+    }
+    const limit = options.count !== undefined && options.count > 0 ? options.count : Infinity;
+
+    if (idSpec === '>') {
+      const { consumer } = this.getOrCreateConsumer(group, consumerName, now);
+      consumer.seenTime = now;
+
+      const startIdx = this.findFirstIndexAfter(group.lastDeliveredId);
+      const result: StreamGroupReadEntry[] = [];
+      for (let i = startIdx; i < this.entries.length && result.length < limit; i++) {
+        const entry = this.entries[i]!;
+        result.push({
+          id: entry.id,
+          ms: entry.ms,
+          seq: entry.seq,
+          fields: entry.fields,
+        });
+      }
+
+      if (result.length > 0) {
+        const last = result[result.length - 1]!;
+        group.lastDeliveredId = { ms: last.ms, seq: last.seq };
+        if (group.entriesRead !== null) {
+          group.entriesRead += result.length;
+        }
+        consumer.activeTime = now;
+
+        if (!options.noAck) {
+          for (const item of result) {
+            const pe: StreamPendingEntry = {
+              id: item.id,
+              ms: item.ms,
+              seq: item.seq,
+              consumer: consumerName,
+              deliveryTime: now,
+              deliveryCount: 1,
+            };
+            group.pel.set(item.id, pe);
+            consumer.pending.set(item.id, pe);
+          }
+        }
+      }
+
+      return result;
+    }
+
+    const startAfter = RedisStream.parseEntryId(idSpec);
+    const { consumer } = this.getOrCreateConsumer(group, consumerName, now);
+    consumer.seenTime = now;
+
+    const matching: StreamPendingEntry[] = [];
+    for (const pe of consumer.pending.values()) {
+      if (RedisStream.compareIds({ ms: pe.ms, seq: pe.seq }, startAfter) > 0) {
+        matching.push(pe);
+      }
+    }
+    matching.sort((a, b) => RedisStream.compareIds(a, b));
+
+    const selected = limit === Infinity ? matching : matching.slice(0, limit);
+    if (selected.length > 0) {
+      consumer.activeTime = now;
+    }
+
+    return selected.map((pe) => {
+      const entry = this.findEntryById({ ms: pe.ms, seq: pe.seq });
+      return {
+        id: pe.id,
+        ms: pe.ms,
+        seq: pe.seq,
+        fields: entry ? entry.fields : null,
+      };
+    });
+  }
+
+  /**
+   * XACK <key> <group> <id> [id ...]
+   */
+  public ackGroup(groupName: string, ids: string[]): number {
+    const canonicalIds = ids.map((raw) => RedisStream.formatId(RedisStream.parseEntryId(raw)));
+    const group = this.groups.get(groupName);
+    if (!group) {
+      return 0;
+    }
+    let acked = 0;
+    for (const id of canonicalIds) {
+      const pe = group.pel.get(id);
+      if (pe) {
+        group.pel.delete(id);
+        group.consumers.get(pe.consumer)?.pending.delete(id);
+        acked++;
+      }
+    }
+    return acked;
+  }
+
+  /**
+   * XPENDING <key> <group> (2-arg summary)
+   */
+  public pendingSummary(groupName: string, key?: string): StreamPendingSummary {
+    const group = this.requireGroup(groupName, key, 'XPENDING');
+    if (group.pel.size === 0) {
+      return { count: 0, minId: null, maxId: null, consumers: [] };
+    }
+
+    let minEntry: StreamPendingEntry | null = null;
+    let maxEntry: StreamPendingEntry | null = null;
+    for (const pe of group.pel.values()) {
+      if (!minEntry || RedisStream.compareIds(pe, minEntry) < 0) {
+        minEntry = pe;
+      }
+      if (!maxEntry || RedisStream.compareIds(pe, maxEntry) > 0) {
+        maxEntry = pe;
+      }
+    }
+
+    const consumers: StreamPendingConsumerSummary[] = [];
+    for (const consumer of group.consumers.values()) {
+      if (consumer.pending.size > 0) {
+        consumers.push({ name: consumer.name, count: consumer.pending.size });
+      }
+    }
+    consumers.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+    return {
+      count: group.pel.size,
+      minId: minEntry!.id,
+      maxId: maxEntry!.id,
+      consumers,
+    };
+  }
+
+  /**
+   * XPENDING <key> <group> [[IDLE min-idle-time] start end count [consumer]]
+   */
+  public pendingRange(
+    groupName: string,
+    options: StreamPendingRangeOptions,
+    key?: string
+  ): StreamPendingDetail[] {
+    const group = this.requireGroup(groupName, key, 'XPENDING');
+    const now = options.now ?? Date.now();
+    if (!Number.isSafeInteger(options.count)) {
+      throw new StreamError('ERR value is not an integer or out of range');
+    }
+    if (options.minIdleTime !== undefined) {
+      RedisStream.assertNonNegativeInt(options.minIdleTime);
+    }
+    const startBound = RedisStream.parseRangeBound(options.start, false);
+    const endBound = RedisStream.parseRangeBound(options.end, true);
+
+    if (options.count <= 0) {
+      return [];
+    }
+
+    const source =
+      options.consumer !== undefined
+        ? group.consumers.get(options.consumer)?.pending.values()
+        : group.pel.values();
+    if (!source) {
+      return [];
+    }
+
+    const matched: StreamPendingDetail[] = [];
+    for (const pe of source) {
+      if (!RedisStream.isWithinRange({ ms: pe.ms, seq: pe.seq }, startBound, endBound)) {
+        continue;
+      }
+      const idleMs = Math.max(0, now - pe.deliveryTime);
+      if (options.minIdleTime !== undefined && idleMs < options.minIdleTime) {
+        continue;
+      }
+      matched.push({
+        id: pe.id,
+        consumer: pe.consumer,
+        idleMs,
+        deliveryCount: pe.deliveryCount,
+      });
+    }
+
+    matched.sort((a, b) =>
+      RedisStream.compareIds(RedisStream.parseId(a.id), RedisStream.parseId(b.id))
+    );
+    return matched.slice(0, options.count);
+  }
+
+  /**
+   * XCLAIM <key> <group> <consumer> <min-idle-time> <id...> [IDLE ms] [TIME ms] [RETRYCOUNT n] [FORCE] [JUSTID]
+   */
+  public claimGroup(
+    groupName: string,
+    consumerName: string,
+    minIdleTime: number,
+    ids: string[],
+    options: StreamClaimOptions = {},
+    key?: string
+  ): StreamClaimResult {
+    const group = this.requireGroup(groupName, key, 'XCLAIM');
+    RedisStream.assertNonNegativeInt(minIdleTime, 'ERR Invalid min-idle-time argument for XCLAIM');
+    if (options.idle !== undefined) {
+      RedisStream.assertNonNegativeInt(options.idle, 'ERR Invalid IDLE option value for XCLAIM');
+    }
+    if (options.time !== undefined) {
+      RedisStream.assertNonNegativeInt(options.time, 'ERR Invalid TIME option value for XCLAIM');
+    }
+    if (options.retryCount !== undefined) {
+      RedisStream.assertNonNegativeInt(
+        options.retryCount,
+        'ERR Invalid RETRYCOUNT option value for XCLAIM'
+      );
+    }
+
+    const parsedIds = ids.map((raw) => RedisStream.parseEntryId(raw));
+    const now = options.now ?? Date.now();
+    const targetDeliveryTime =
+      options.time !== undefined
+        ? options.time
+        : options.idle !== undefined
+          ? Math.max(0, now - options.idle)
+          : now;
+
+    const claimedIds: string[] = [];
+    const claimedEntries: StreamEntry[] = [];
+    const seen = new Set<string>();
+
+    for (const targetId of parsedIds) {
+      const idStr = RedisStream.formatId(targetId);
+      if (seen.has(idStr)) continue;
+      seen.add(idStr);
+
+      const existingPel = group.pel.get(idStr);
+      const streamEntry = this.findEntryById(targetId);
+
+      if (existingPel !== undefined) {
+        const idleMs = Math.max(0, now - existingPel.deliveryTime);
+        if (idleMs < minIdleTime) {
+          continue;
+        }
+        if (streamEntry === null) {
+          group.pel.delete(idStr);
+          group.consumers.get(existingPel.consumer)?.pending.delete(idStr);
+          continue;
+        }
+        const targetConsumer = this.transferPelOwnership(group, existingPel, consumerName, now);
+        existingPel.deliveryTime = targetDeliveryTime;
+        if (options.retryCount !== undefined) {
+          existingPel.deliveryCount = options.retryCount;
+        } else if (!options.justId) {
+          existingPel.deliveryCount += 1;
+        }
+        targetConsumer.seenTime = now;
+        targetConsumer.activeTime = now;
+        claimedIds.push(idStr);
+        claimedEntries.push(streamEntry);
+      } else if (options.force && streamEntry !== null) {
+        const pe: StreamPendingEntry = {
+          id: idStr,
+          ms: targetId.ms,
+          seq: targetId.seq,
+          consumer: consumerName,
+          deliveryTime: targetDeliveryTime,
+          deliveryCount: options.retryCount !== undefined ? options.retryCount : 1,
+        };
+        group.pel.set(idStr, pe);
+        const { consumer } = this.getOrCreateConsumer(group, consumerName, now);
+        consumer.pending.set(idStr, pe);
+        consumer.seenTime = now;
+        consumer.activeTime = now;
+        claimedIds.push(idStr);
+        claimedEntries.push(streamEntry);
+      }
+    }
+
+    return options.justId
+      ? { justId: true, ids: claimedIds }
+      : { justId: false, entries: claimedEntries };
+  }
+
+  /**
+   * XINFO GROUPS <key>
+   */
+  public infoGroups(): StreamGroupInfo[] {
+    const out: StreamGroupInfo[] = [];
+    for (const group of this.groups.values()) {
+      let lag: number | null;
+      if (RedisStream.compareIds(group.lastDeliveredId, this.lastId) >= 0) {
+        lag = 0;
+      } else if (group.entriesRead !== null) {
+        lag = Math.max(0, this.entriesAdded - group.entriesRead);
+      } else if (this.entries.length === 0) {
+        lag = 0;
+      } else {
+        const first = this.entries[0]!;
+        if (RedisStream.compareIds(group.lastDeliveredId, { ms: first.ms, seq: first.seq }) >= 0) {
+          lag = this.entries.length - this.findFirstIndexAfter(group.lastDeliveredId);
+        } else {
+          lag = null;
+        }
+      }
+
+      out.push({
+        name: group.name,
+        consumers: group.consumers.size,
+        pending: group.pel.size,
+        'last-delivered-id': RedisStream.formatId(group.lastDeliveredId),
+        'entries-read': group.entriesRead,
+        lag,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * XINFO CONSUMERS <key> <group>
+   */
+  public infoConsumers(
+    groupName: string,
+    now: number = Date.now(),
+    key?: string
+  ): StreamConsumerInfo[] {
+    const group = this.requireGroup(groupName, key);
+    const out: StreamConsumerInfo[] = [];
+    for (const c of group.consumers.values()) {
+      out.push({
+        name: c.name,
+        pending: c.pending.size,
+        idle: Math.max(0, now - c.seenTime),
+        inactive: c.activeTime !== null ? Math.max(0, now - c.activeTime) : -1,
+      });
+    }
+    return out;
   }
 
   /**

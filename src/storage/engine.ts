@@ -1,5 +1,19 @@
 import { SkipList, parseScoreBound, parseLexBound, type ScoreRangeOptions } from './skiplist.ts';
-import { RedisStream, StreamError, type StreamEntry, type StreamInfo } from './stream.ts';
+import {
+  RedisStream,
+  StreamError,
+  type StreamEntry,
+  type StreamInfo,
+  type StreamGroupInfo,
+  type StreamConsumerInfo,
+  type StreamPendingSummary,
+  type StreamPendingDetail,
+  type StreamPendingRangeOptions,
+  type StreamGroupReadEntry,
+  type StreamReadGroupOptions,
+  type StreamClaimOptions,
+  type StreamClaimResult,
+} from './stream.ts';
 import { BitmapHelper, type BitfieldOp } from './bitmap.ts';
 import { HyperLogLog } from './hll.ts';
 import { AOFManager } from './aof.ts';
@@ -3303,6 +3317,155 @@ export class StorageEngine {
       this.emitKeyspace('module', 'xgroup-delconsumer', key);
     }
     return removedPending;
+  }
+
+  public xreadGroup(
+    groupName: string,
+    consumerName: string,
+    streams: Array<{ key: string; id: string }>,
+    options: StreamReadGroupOptions = {}
+  ): Array<{ key: string; entries: StreamGroupReadEntry[] }> {
+    if (options.count !== undefined) {
+      RedisStream.assertNonNegativeInt(options.count);
+    }
+    if (streams.length === 0) {
+      throw new StreamError("wrong number of arguments for 'xreadgroup' command");
+    }
+
+    // Validate all stream keys, groups, and IDs atomically before mutating any state
+    const resolved: Array<{
+      key: string;
+      id: string;
+      entry: StorageEntry;
+      stream: RedisStream;
+    }> = [];
+    for (const spec of streams) {
+      if (spec.id !== '>') {
+        RedisStream.parseEntryId(spec.id);
+      }
+      const entry = this.store.get(spec.key);
+      if (!entry || this.isExpired(spec.key, entry)) {
+        throw StreamError.noGroup(groupName, spec.key, 'XREADGROUP');
+      }
+      if (entry.data.type !== 'stream') {
+        throw new WrongTypeError();
+      }
+      const stream = entry.data.value;
+      if (!stream.getGroup(groupName)) {
+        throw StreamError.noGroup(groupName, spec.key, 'XREADGROUP');
+      }
+      resolved.push({ key: spec.key, id: spec.id, entry, stream });
+    }
+
+    const now = options.now ?? Date.now();
+    const results: Array<{ key: string; entries: StreamGroupReadEntry[] }> = [];
+
+    for (const { key, id, entry, stream } of resolved) {
+      const prevBytes = stream.estimateGroupBytes();
+      const entries = stream.readGroup(groupName, consumerName, id, { ...options, now }, key);
+      this.adjustStreamMemory(prevBytes, stream);
+      entry.updatedAt = now;
+      this.recordAccess(entry);
+
+      if (id === '>') {
+        if (entries.length > 0) {
+          results.push({ key, entries });
+          this.emitKeyspace('module', 'xreadgroup', key);
+        }
+      } else {
+        results.push({ key, entries });
+      }
+    }
+
+    return results;
+  }
+
+  public xack(key: string, groupName: string, ...ids: string[]): number {
+    for (const id of ids) {
+      RedisStream.parseEntryId(id);
+    }
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      return 0;
+    }
+    if (entry.data.type !== 'stream') {
+      throw new WrongTypeError();
+    }
+    const stream = entry.data.value;
+    const prevBytes = stream.estimateGroupBytes();
+    const acked = stream.ackGroup(groupName, ids);
+    if (acked > 0) {
+      this.adjustStreamMemory(prevBytes, stream);
+      entry.updatedAt = Date.now();
+      this.recordAccess(entry);
+      this.emitKeyspace('module', 'xack', key);
+    }
+    return acked;
+  }
+
+  private requireStreamWithGroup(
+    key: string,
+    groupName: string,
+    context: string
+  ): { entry: StorageEntry; stream: RedisStream } {
+    const entry = this.store.get(key);
+    if (!entry || this.isExpired(key, entry)) {
+      this.emitKeyspace('missed', 'missed', key);
+      throw StreamError.noGroup(groupName, key, context);
+    }
+    if (entry.data.type !== 'stream') {
+      throw new WrongTypeError();
+    }
+    return { entry, stream: entry.data.value };
+  }
+
+  public xpendingSummary(key: string, groupName: string): StreamPendingSummary {
+    const { entry, stream } = this.requireStreamWithGroup(key, groupName, 'XPENDING');
+    this.recordAccess(entry);
+    return stream.pendingSummary(groupName, key);
+  }
+
+  public xpendingRange(
+    key: string,
+    groupName: string,
+    options: StreamPendingRangeOptions
+  ): StreamPendingDetail[] {
+    const { entry, stream } = this.requireStreamWithGroup(key, groupName, 'XPENDING');
+    this.recordAccess(entry);
+    return stream.pendingRange(groupName, options, key);
+  }
+
+  public xclaim(
+    key: string,
+    groupName: string,
+    consumerName: string,
+    minIdleTime: number,
+    ids: string[],
+    options: StreamClaimOptions = {}
+  ): StreamClaimResult {
+    const { entry, stream } = this.requireStreamWithGroup(key, groupName, 'XCLAIM');
+    const prevBytes = stream.estimateGroupBytes();
+    const result = stream.claimGroup(groupName, consumerName, minIdleTime, ids, options, key);
+    this.adjustStreamMemory(prevBytes, stream);
+    const count = result.justId ? result.ids.length : result.entries.length;
+    if (count > 0) {
+      entry.updatedAt = Date.now();
+      this.recordAccess(entry);
+      this.emitKeyspace('module', 'xclaim', key);
+    }
+    return result;
+  }
+
+  public xinfoGroups(key: string): StreamGroupInfo[] {
+    const { entry, stream } = this.requireExistingStream(key, 'ERR no such key');
+    this.recordAccess(entry);
+    return stream.infoGroups();
+  }
+
+  public xinfoConsumers(key: string, groupName: string): StreamConsumerInfo[] {
+    const { entry, stream } = this.requireExistingStream(key, 'ERR no such key');
+    this.recordAccess(entry);
+    return stream.infoConsumers(groupName, Date.now(), key);
   }
 
   // ==========================================
