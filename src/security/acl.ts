@@ -190,6 +190,7 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
   ping: ['fast', 'connection'],
   echo: ['fast', 'connection'],
   quit: ['fast', 'connection'],
+  reset: ['fast', 'connection'],
   auth: ['fast', 'connection'],
   command: ['slow', 'connection'],
   time: ['fast'],
@@ -224,6 +225,16 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
   psubscribe: ['pubsub', 'slow'],
   punsubscribe: ['pubsub', 'slow'],
   publish: ['pubsub', 'fast'],
+  ssubscribe: ['pubsub', 'slow'],
+  sunsubscribe: ['pubsub', 'slow'],
+  spublish: ['pubsub', 'fast'],
+  pubsub: ['pubsub', 'slow'],
+  'pubsub|channels': ['pubsub', 'slow'],
+  'pubsub|numsub': ['pubsub', 'slow'],
+  'pubsub|numpat': ['pubsub', 'slow'],
+  'pubsub|shardchannels': ['pubsub', 'slow'],
+  'pubsub|shardnumsub': ['pubsub', 'slow'],
+  'pubsub|help': ['pubsub', 'slow'],
 
   // Strings
   get: ['read', 'fast', 'string'],
@@ -1548,14 +1559,16 @@ export function extractCommandResources(
       break;
     }
 
-    case 'PUBLISH': {
+    case 'PUBLISH':
+    case 'SPUBLISH': {
       if (args.length >= 2) {
         channels.push({ channel: readRespToken(args[1]), isPattern: false });
       }
       break;
     }
 
-    case 'SUBSCRIBE': {
+    case 'SUBSCRIBE':
+    case 'SSUBSCRIBE': {
       for (let i = 1; i < args.length; i++) {
         channels.push({ channel: readRespToken(args[i]), isPattern: false });
       }

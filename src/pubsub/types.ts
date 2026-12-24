@@ -20,8 +20,10 @@ export interface Subscriber {
 export interface SubscriberState {
   channels: Set<string>;
   patterns: Set<string>;
+  shardChannels: Set<string>;
   readonly channelCount: number;
   readonly patternCount: number;
+  readonly shardChannelCount: number;
   readonly totalSubscriptions: number;
   readonly isPubSubMode: boolean;
 }
@@ -29,7 +31,13 @@ export interface SubscriberState {
 /**
  * Subscription acknowledgment message action types.
  */
-export type SubscriptionAckType = 'subscribe' | 'unsubscribe' | 'psubscribe' | 'punsubscribe';
+export type SubscriptionAckType =
+  | 'subscribe'
+  | 'unsubscribe'
+  | 'psubscribe'
+  | 'punsubscribe'
+  | 'ssubscribe'
+  | 'sunsubscribe';
 
 /**
  * Structured representation of a subscription acknowledgment frame.
@@ -43,7 +51,7 @@ export interface SubscriptionAckMessage {
 /**
  * PubSub push notification types.
  */
-export type PubSubPushType = 'message' | 'pmessage';
+export type PubSubPushType = 'message' | 'pmessage' | 'smessage';
 
 /**
  * Direct channel push message payload.
@@ -65,9 +73,18 @@ export interface PatternPushMessage {
 }
 
 /**
+ * Sharded channel push message payload (Redis 7.0+ Sharded Pub/Sub).
+ */
+export interface ShardChannelPushMessage {
+  type: 'smessage';
+  channel: string;
+  message: Buffer | string;
+}
+
+/**
  * Union of all pubsub push message types.
  */
-export type PubSubPushMessage = ChannelPushMessage | PatternPushMessage;
+export type PubSubPushMessage = ChannelPushMessage | PatternPushMessage | ShardChannelPushMessage;
 
 /**
  * Internal entry tracking compiled regex pattern and active subscribers.

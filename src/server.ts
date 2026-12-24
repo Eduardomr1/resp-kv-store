@@ -692,7 +692,7 @@ export class TCPServer {
     }
 
     // 0. Authentication & Pre-dispatch ACL Enforcement
-    if (commandName !== 'AUTH' && commandName !== 'QUIT') {
+    if (commandName !== 'AUTH' && commandName !== 'QUIT' && commandName !== 'RESET') {
       if (!clientSession.authenticated) {
         return RESPSerializer.encodeError('NOAUTH Authentication required.', 'NOAUTH');
       }
@@ -716,16 +716,24 @@ export class TCPServer {
         'PSUBSCRIBE',
         'UNSUBSCRIBE',
         'PUNSUBSCRIBE',
+        'SSUBSCRIBE',
+        'SUNSUBSCRIBE',
         'PING',
+        'RESET',
         'QUIT',
       ]);
       if (!allowed.has(commandName)) {
-        return RESPSerializer.encodeError('only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT allowed in this context');
+        return RESPSerializer.encodeError(
+          `Can't execute '${commandName.toLowerCase()}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context`
+        );
       }
     }
 
     // 2. Transaction MULTI queueing check
     if (session.isMulti) {
+      if (commandName === 'RESET') {
+        return this.dispatchCommand(commandName, args, socket, session);
+      }
       if (commandName === 'EXEC') {
         return this.transactions.exec(session);
       }
@@ -798,11 +806,36 @@ export class TCPServer {
         // CONNECTION & BASE
         // =======================
         case 'PING': {
-          if (args.length === 1) return RESP_CONSTANTS.PONG;
-          if (args.length === 2 && args[1].type === 'bulk_string') {
-            return RESPSerializer.encodeBulkString(args[1].value);
+          if (args.length > 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'ping' command");
           }
-          return RESPSerializer.encodeError("wrong number of arguments for 'ping' command");
+          if (args.length === 2 && args[1].type !== 'bulk_string') {
+            return RESPSerializer.encodeError("wrong number of arguments for 'ping' command");
+          }
+          if (this.pubsub.isPubSubMode(socket)) {
+            const payload = args.length === 2 && args[1].type === 'bulk_string' ? args[1].value : '';
+            return RESPSerializer.encodeArray(['pong', payload]);
+          }
+          if (args.length === 1) return RESP_CONSTANTS.PONG;
+          return RESPSerializer.encodeBulkString((args[1] as any).value);
+        }
+
+        case 'RESET': {
+          if (args.length !== 1) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'reset' command");
+          }
+          this.pubsub.removeSubscriber(socket);
+          if (session.isMulti) {
+            this.transactions.discard(session);
+          }
+          this.transactions.unwatch(session);
+          const cs = this.clientRegistry.get(socket);
+          if (cs) {
+            cs.name = null;
+            cs.user = 'default';
+            cs.authenticated = this.acl.isDefaultAutoAuth();
+          }
+          return RESPSerializer.encodeSimpleString('RESET');
         }
 
         case 'ECHO': {
@@ -904,6 +937,109 @@ export class TCPServer {
           const message = (args[2] as any).value;
           const count = this.pubsub.publish(channel, message);
           return RESPSerializer.encodeInteger(count);
+        }
+
+        case 'SSUBSCRIBE': {
+          if (args.length < 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'ssubscribe' command");
+          }
+          const channels = args.slice(1).map((a) => TCPServer.argToString(a));
+          const frames = this.pubsub.ssubscribe(socket, ...channels);
+          return Buffer.concat(frames);
+        }
+
+        case 'SUNSUBSCRIBE': {
+          const channels = args.slice(1).map((a) => TCPServer.argToString(a));
+          const frames =
+            channels.length === 0
+              ? this.pubsub.sunsubscribeAll(socket)
+              : this.pubsub.sunsubscribe(socket, ...channels);
+          return Buffer.concat(frames);
+        }
+
+        case 'SPUBLISH': {
+          if (args.length !== 3 || args[2].type !== 'bulk_string') {
+            return RESPSerializer.encodeError("wrong number of arguments for 'spublish' command");
+          }
+          const channel = TCPServer.argToString(args[1]);
+          const message = args[2].value;
+          const count = this.pubsub.spublish(channel, message);
+          return RESPSerializer.encodeInteger(count);
+        }
+
+        case 'PUBSUB': {
+          if (args.length < 2) {
+            return RESPSerializer.encodeError("wrong number of arguments for 'pubsub' command");
+          }
+          const rawSub = TCPServer.argToString(args[1]);
+          const sub = rawSub.toUpperCase();
+
+          if (sub === 'CHANNELS') {
+            if (args.length > 3) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'pubsub|channels' command");
+            }
+            const pattern = args.length === 3 ? TCPServer.argToString(args[2]) : undefined;
+            return RESPSerializer.encodeArray(this.pubsub.getActiveChannels(pattern));
+          }
+
+          if (sub === 'NUMSUB') {
+            const channels = args.slice(2).map((a) => TCPServer.argToString(a));
+            const pairs = this.pubsub.getNumSub(channels);
+            const flat: (string | number)[] = [];
+            for (const [ch, count] of pairs) {
+              flat.push(ch, count);
+            }
+            return RESPSerializer.encodeArray(flat);
+          }
+
+          if (sub === 'NUMPAT') {
+            if (args.length !== 2) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'pubsub|numpat' command");
+            }
+            return RESPSerializer.encodeInteger(this.pubsub.getNumPat());
+          }
+
+          if (sub === 'SHARDCHANNELS') {
+            if (args.length > 3) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'pubsub|shardchannels' command");
+            }
+            const pattern = args.length === 3 ? TCPServer.argToString(args[2]) : undefined;
+            return RESPSerializer.encodeArray(this.pubsub.getShardChannels(pattern));
+          }
+
+          if (sub === 'SHARDNUMSUB') {
+            const channels = args.slice(2).map((a) => TCPServer.argToString(a));
+            const pairs = this.pubsub.getShardNumSub(channels);
+            const flat: (string | number)[] = [];
+            for (const [ch, count] of pairs) {
+              flat.push(ch, count);
+            }
+            return RESPSerializer.encodeArray(flat);
+          }
+
+          if (sub === 'HELP') {
+            if (args.length !== 2) {
+              return RESPSerializer.encodeError("wrong number of arguments for 'pubsub|help' command");
+            }
+            return RESPSerializer.encodeArray([
+              'PUBSUB <subcommand> [<arg> [value] [opt] ...]. Subcommands are:',
+              'CHANNELS [<pattern>]',
+              "    Return the currently active channels matching a <pattern> (default: '*').",
+              'NUMPAT',
+              '    Return number of subscriptions to patterns.',
+              'NUMSUB [<channel> ...]',
+              '    Return the number of subscribers for the specified channels, excluding',
+              '    pattern subscriptions(default: no channels).',
+              'SHARDCHANNELS [<pattern>]',
+              "    Return the currently active shard level channels matching a <pattern> (default: '*').",
+              'SHARDNUMSUB [<shardchannel> ...]',
+              '    Return the number of subscribers for the specified shard level channel(s)',
+              'HELP',
+              '    Print this help.',
+            ]);
+          }
+
+          return RESPSerializer.encodeError(`ERR unknown subcommand '${rawSub}'. Try PUBSUB HELP.`);
         }
 
         // =======================
