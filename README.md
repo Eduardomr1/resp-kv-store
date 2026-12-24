@@ -138,12 +138,16 @@ Engineered with **Systems & Backend Core Engineering** standards: full binary sa
 - Atomic sequential execution blocks: `MULTI`, `EXEC`, `DISCARD`.
 - Optimistic locking via `WATCH` and `UNWATCH`: Per-key version tracking (`keyVersions`). If a watched key is modified by another client before `EXEC`, the transaction safely aborts and returns Null Array (`*-1\r\n`).
 
-### 10. Pub/Sub Engine & Keyspace Event Notifications
-- Direct channels (`SUBSCRIBE`, `UNSUBSCRIBE`).
-- Glob pattern channels (`PSUBSCRIBE`, `PUNSUBSCRIBE`).
-- Message broadcasting (`PUBLISH`) to both direct and pattern-matching subscribers.
+### 10. Pub/Sub Engine, Introspection, Sharded Pub/Sub & Keyspace Events
+- **Classic Pub/Sub**: Direct channels (`SUBSCRIBE`, `UNSUBSCRIBE`), glob pattern channels (`PSUBSCRIBE`, `PUNSUBSCRIBE`), and multi-subscriber broadcasting (`PUBLISH`).
+- **Redis 7.0 Sharded Pub/Sub**: Isolated sharded channel subscriptions (`SSUBSCRIBE`, `SUNSUBSCRIBE`) and binary-safe publishing (`SPUBLISH`) emitting `['ssubscribe', channel, count]`, `['sunsubscribe', channel, count]`, and `['smessage', channel, payload]` frames independent of classic channels and glob patterns, with full ACL `@pubsub` and `&<pattern>` enforcement plus automatic socket disconnect cleanup.
+- **Pub/Sub Introspection (`PUBSUB`)**:
+  - `PUBSUB CHANNELS [pattern]` & `PUBSUB SHARDCHANNELS [pattern]`: List active classic or sharded channels with optional glob filtering.
+  - `PUBSUB NUMSUB [channel ...]` & `PUBSUB SHARDNUMSUB [channel ...]`: Return paired subscriber counts per channel (`0` for non-existent channels).
+  - `PUBSUB NUMPAT`: Return total active pattern subscriptions across all clients.
+  - `PUBSUB HELP`: Return structured subcommand help.
 - **Keyspace Event Notifications (`notify-keyspace-events`)**: Real-time reactive emission to `__keyspace@0__:<key>` and `__keyevent@0__:<event>` integrated with `StorageEngine`, passive/active TTL expiration, `maxmemory` eviction, and mutations across collections, Streams, and RedisJSON.
-- Strict context isolation: sockets in Pub/Sub mode may only invoke subscription or termination commands.
+- **Strict Subscribed-Mode Isolation**: Sockets in Pub/Sub mode may only invoke `(P|S)SUBSCRIBE`, `(P|S)UNSUBSCRIBE`, `PING`, `RESET`, or `QUIT`.
 
 ### 11. Redis Streams & Append-Only Message Log
 - Immutable log keyed by monotonic timestamps (`<msTime>-<seqNumber>`).
@@ -505,6 +509,18 @@ redis-cli -p 6379 JSON.OBJKEYS user:1 $
 redis-cli -p 6379 JSON.TOGGLE user:1 $.active
 # Output: 1) (integer) 0
 
+# Pub/Sub Introspection & Redis 7 Sharded Pub/Sub
+redis-cli -p 6379 SSUBSCRIBE orders:shard:1
+redis-cli -p 6379 SPUBLISH orders:shard:1 '{"orderId":42}'
+# Output: (integer) 1
+redis-cli -p 6379 PUBSUB SHARDCHANNELS 'orders:*'
+# Output: 1) "orders:shard:1"
+redis-cli -p 6379 PUBSUB SHARDNUMSUB orders:shard:1
+# Output: 1) "orders:shard:1"  2) (integer) 1
+redis-cli -p 6379 PUBSUB CHANNELS 'news:*'
+redis-cli -p 6379 PUBSUB NUMSUB news:tech
+redis-cli -p 6379 PUBSUB NUMPAT
+
 # Keyspace Event Notifications & CONFIG
 redis-cli -p 6379 CONFIG SET notify-keyspace-events KEA
 # Output: OK
@@ -569,7 +585,7 @@ redis-cli -p 6379 INFO
 
 ## 🧪 Unit & Integration Tests
 
-The project includes 36 test files (71 suites) with **276 automated tests** covering every subsystem:
+The project includes 39 test files (75 suites) with **288 automated tests** covering every subsystem:
 
 ```bash
 npm test
@@ -612,8 +628,9 @@ npm test
 34. `tests/set_zset_ext.test.ts`: Set & Sorted Set extensions (`SINTERCARD`, `ZMSCORE`, `ZINTERCARD`, `ZRANDMEMBER` with `LIMIT` and `WITHSCORES`) covering `StorageEngine` unit behavior, `WrongTypeError`, ACL enforcement, and live TCP integration.
 35. `tests/zset_ext.test.ts`: Sorted Set lex/range-delete/algebra extensions (`ZLEXCOUNT`, `ZRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZUNIONSTORE`, `ZINTERSTORE` with `WEIGHTS`/`AGGREGATE`), AOF replay, ACL permissions, and live TCP integration.
 36. `tests/stream_ext.test.ts`: Stream extensions (`XDEL`, `XTRIM` with `MAXLEN`/`MINID`, and `XINFO STREAM`), AOF replay, ACL enforcement, and live TCP integration.
+37. `tests/pubsub_ext.test.ts`: Pub/Sub introspection (`PUBSUB CHANNELS`, `PUBSUB NUMSUB`, `PUBSUB NUMPAT`, `PUBSUB SHARDCHANNELS`, `PUBSUB SHARDNUMSUB`, `PUBSUB HELP`) and Redis 7 Sharded Pub/Sub (`SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH`, isolation from classic Pub/Sub, subscribed-mode `PING`/`RESET`, socket disconnect cleanup, and ACL `&<pattern>` enforcement).
 
-**Test execution result**: `282 pass, 0 fail (100% passing)`.
+**Test execution result**: `288 pass, 0 fail (100% passing)`.
 
 ---
 
@@ -692,7 +709,7 @@ resp-kv-store/
 │   └── transactions/            # MULTI/EXEC transaction engine and optimistic WATCH locking
 │       ├── manager.ts
 │       └── types.ts
-├── tests/                       # 35 unit and integration test files (271 tests)
+├── tests/                       # 39 unit and integration test files (288 tests)
 ├── package.json
 └── tsconfig.json
 ```
