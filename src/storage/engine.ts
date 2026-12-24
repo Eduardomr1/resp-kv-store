@@ -1,5 +1,5 @@
 import { SkipList, parseScoreBound, parseLexBound, type ScoreRangeOptions } from './skiplist.ts';
-import { RedisStream, type StreamEntry, type StreamInfo } from './stream.ts';
+import { RedisStream, StreamError, type StreamEntry, type StreamInfo } from './stream.ts';
 import { BitmapHelper, type BitfieldOp } from './bitmap.ts';
 import { HyperLogLog } from './hll.ts';
 import { AOFManager } from './aof.ts';
@@ -3157,17 +3157,152 @@ export class StorageEngine {
     return removed.length;
   }
 
-  public xinfoStream(key: string): StreamInfo {
+  private requireExistingStream(
+    key: string,
+    missingMessage: string = 'ERR no such key'
+  ): { entry: StorageEntry; stream: RedisStream } {
     const entry = this.store.get(key);
     if (!entry || this.isExpired(key, entry)) {
       this.emitKeyspace('missed', 'missed', key);
-      throw new Error('ERR no such key');
+      throw new StreamError(missingMessage);
     }
     if (entry.data.type !== 'stream') {
       throw new WrongTypeError();
     }
+    return { entry, stream: entry.data.value };
+  }
+
+  private adjustStreamMemory(prevGroupBytes: number, stream: RedisStream): void {
+    const delta = stream.estimateGroupBytes() - prevGroupBytes;
+    if (delta !== 0) {
+      this.statsCounters.memoryEstimateBytes = Math.max(
+        0,
+        this.statsCounters.memoryEstimateBytes + delta
+      );
+    }
+  }
+
+  public xinfoStream(key: string): StreamInfo {
+    const { entry, stream } = this.requireExistingStream(key, 'ERR no such key');
     this.recordAccess(entry);
-    return (entry.data.value as RedisStream).info();
+    return stream.info();
+  }
+
+  public xgroupCreate(
+    key: string,
+    groupName: string,
+    idSpec: string,
+    mkstream: boolean = false,
+    entriesRead?: number | null
+  ): void {
+    const existing = this.store.get(key);
+    const exists = existing !== undefined && !this.isExpired(key, existing);
+
+    if (!exists) {
+      if (!mkstream) {
+        throw new StreamError(
+          'ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.'
+        );
+      }
+      const stream = new RedisStream();
+      stream.createGroup(groupName, idSpec, entriesRead);
+      const data: StorageData = { type: 'stream', value: stream };
+      this.trackMemoryEstimate(key, data);
+      try {
+        this.memoryGovernor.evictIfNeeded();
+      } catch (err) {
+        this.reclaimMemoryEstimate(key, data);
+        throw err;
+      }
+      const now = Date.now();
+      this.store.set(key, {
+        data,
+        expiresAt: null,
+        createdAt: now,
+        updatedAt: now,
+        lastAccessTime: now,
+        lfuCounter: LFU_INIT_VAL,
+        lfuDecayTime: now,
+      });
+      this.emitKeyspace('module', 'xgroup-create', key);
+      return;
+    }
+
+    if (existing!.data.type !== 'stream') {
+      throw new WrongTypeError();
+    }
+    const stream = existing!.data.value;
+    const prevBytes = stream.estimateGroupBytes();
+    stream.createGroup(groupName, idSpec, entriesRead);
+    this.adjustStreamMemory(prevBytes, stream);
+    existing!.updatedAt = Date.now();
+    this.recordAccess(existing!);
+    this.emitKeyspace('module', 'xgroup-create', key);
+  }
+
+  public xgroupDestroy(key: string, groupName: string): number {
+    const { entry, stream } = this.requireExistingStream(
+      key,
+      'ERR The XGROUP subcommand requires the key to exist'
+    );
+    const prevBytes = stream.estimateGroupBytes();
+    const destroyed = stream.destroyGroup(groupName);
+    if (destroyed > 0) {
+      this.adjustStreamMemory(prevBytes, stream);
+      entry.updatedAt = Date.now();
+      this.recordAccess(entry);
+      this.emitKeyspace('module', 'xgroup-destroy', key);
+    }
+    return destroyed;
+  }
+
+  public xgroupSetId(
+    key: string,
+    groupName: string,
+    idSpec: string,
+    entriesRead?: number | null
+  ): void {
+    const { entry, stream } = this.requireExistingStream(
+      key,
+      'ERR The XGROUP subcommand requires the key to exist'
+    );
+    stream.setGroupId(groupName, idSpec, entriesRead, key);
+    entry.updatedAt = Date.now();
+    this.recordAccess(entry);
+    this.emitKeyspace('module', 'xgroup-setid', key);
+  }
+
+  public xgroupCreateConsumer(key: string, groupName: string, consumerName: string): number {
+    const { entry, stream } = this.requireExistingStream(
+      key,
+      'ERR The XGROUP subcommand requires the key to exist'
+    );
+    const prevBytes = stream.estimateGroupBytes();
+    const created = stream.createConsumer(groupName, consumerName, Date.now(), key);
+    if (created > 0) {
+      this.adjustStreamMemory(prevBytes, stream);
+      entry.updatedAt = Date.now();
+      this.recordAccess(entry);
+      this.emitKeyspace('module', 'xgroup-createconsumer', key);
+    }
+    return created;
+  }
+
+  public xgroupDelConsumer(key: string, groupName: string, consumerName: string): number {
+    const { entry, stream } = this.requireExistingStream(
+      key,
+      'ERR The XGROUP subcommand requires the key to exist'
+    );
+    const prevBytes = stream.estimateGroupBytes();
+    const hadConsumer = stream.getGroup(groupName)?.consumers.has(consumerName) ?? false;
+    const removedPending = stream.delConsumer(groupName, consumerName, key);
+    if (hadConsumer) {
+      this.adjustStreamMemory(prevBytes, stream);
+      entry.updatedAt = Date.now();
+      this.recordAccess(entry);
+      this.emitKeyspace('module', 'xgroup-delconsumer', key);
+    }
+    return removedPending;
   }
 
   // ==========================================
@@ -4381,6 +4516,7 @@ export class StorageEngine {
             size += Buffer.byteLength(k) + v.length + 16;
           }
         }
+        size += stream.estimateGroupBytes();
         return size;
       }
       case 'MBbloom--':

@@ -167,6 +167,7 @@ export class RedisStream {
   private entries: StreamEntry[] = [];
   private lastId: StreamId = { ms: 0, seq: 0 };
   private entriesAdded: number = 0;
+  private groups: Map<string, StreamConsumerGroup> = new Map();
 
   constructor() {}
 
@@ -318,6 +319,89 @@ export class RedisStream {
 
   public getEntries(): StreamEntry[] {
     return this.entries;
+  }
+
+  public hasGroups(): boolean {
+    return this.groups.size > 0;
+  }
+
+  public getGroups(): Map<string, StreamConsumerGroup> {
+    return this.groups;
+  }
+
+  public getGroup(groupName: string): StreamConsumerGroup | undefined {
+    return this.groups.get(groupName);
+  }
+
+  public estimateGroupBytes(): number {
+    let size = 0;
+    for (const group of this.groups.values()) {
+      size += Buffer.byteLength(group.name) + 64;
+      for (const consumer of group.consumers.values()) {
+        size += Buffer.byteLength(consumer.name) + 48;
+      }
+      for (const pe of group.pel.values()) {
+        size += Buffer.byteLength(pe.consumer) + 64;
+      }
+    }
+    return size;
+  }
+
+  protected requireGroup(groupName: string, key?: string, context?: string): StreamConsumerGroup {
+    const group = this.groups.get(groupName);
+    if (!group) {
+      throw StreamError.noGroup(groupName, key, context);
+    }
+    return group;
+  }
+
+  protected getOrCreateConsumer(
+    group: StreamConsumerGroup,
+    consumerName: string,
+    now: number
+  ): { consumer: StreamConsumer; created: boolean } {
+    const existing = group.consumers.get(consumerName);
+    if (existing) {
+      return { consumer: existing, created: false };
+    }
+    const consumer: StreamConsumer = {
+      name: consumerName,
+      seenTime: now,
+      activeTime: null,
+      pending: new Map(),
+    };
+    group.consumers.set(consumerName, consumer);
+    return { consumer, created: true };
+  }
+
+  private countEntriesUpTo(id: StreamId): number {
+    let lo = 0;
+    let hi = this.entries.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const e = this.entries[mid]!;
+      if (RedisStream.compareIds({ ms: e.ms, seq: e.seq }, id) <= 0) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo;
+  }
+
+  protected computeEntriesRead(id: StreamId, explicitEntriesRead?: number | null): number | null {
+    if (explicitEntriesRead !== undefined) {
+      if (explicitEntriesRead !== null) {
+        RedisStream.assertNonNegativeInt(explicitEntriesRead);
+      }
+      return explicitEntriesRead;
+    }
+    if (id.ms === 0 && id.seq === 0) return 0;
+    if (RedisStream.compareIds(id, this.lastId) >= 0) return this.entriesAdded;
+    if (this.entriesAdded === this.entries.length) {
+      return this.countEntriesUpTo(id);
+    }
+    return null;
   }
 
   /**
@@ -604,6 +688,84 @@ export class RedisStream {
     }
 
     return result;
+  }
+
+  /**
+   * XGROUP CREATE <key> <group> <id|$>
+   */
+  public createGroup(
+    groupName: string,
+    idSpec: string,
+    entriesRead?: number | null
+  ): StreamConsumerGroup {
+    if (this.groups.has(groupName)) {
+      throw StreamError.busyGroup();
+    }
+    const lastDeliveredId = RedisStream.parseGroupId(idSpec, this.lastId);
+    const resolvedEntriesRead = this.computeEntriesRead(lastDeliveredId, entriesRead);
+    const group: StreamConsumerGroup = {
+      name: groupName,
+      lastDeliveredId,
+      entriesRead: resolvedEntriesRead,
+      pel: new Map(),
+      consumers: new Map(),
+    };
+    this.groups.set(groupName, group);
+    return group;
+  }
+
+  /**
+   * XGROUP DESTROY <key> <group>
+   */
+  public destroyGroup(groupName: string): number {
+    return this.groups.delete(groupName) ? 1 : 0;
+  }
+
+  /**
+   * XGROUP SETID <key> <group> <id|$>
+   */
+  public setGroupId(
+    groupName: string,
+    idSpec: string,
+    entriesRead?: number | null,
+    key?: string
+  ): void {
+    const group = this.requireGroup(groupName, key);
+    const nextId = RedisStream.parseGroupId(idSpec, this.lastId);
+    group.lastDeliveredId = nextId;
+    group.entriesRead = this.computeEntriesRead(nextId, entriesRead);
+  }
+
+  /**
+   * XGROUP CREATECONSUMER <key> <group> <consumer>
+   */
+  public createConsumer(
+    groupName: string,
+    consumerName: string,
+    now: number = Date.now(),
+    key?: string
+  ): number {
+    const group = this.requireGroup(groupName, key);
+    const { created } = this.getOrCreateConsumer(group, consumerName, now);
+    return created ? 1 : 0;
+  }
+
+  /**
+   * XGROUP DELCONSUMER <key> <group> <consumer>
+   */
+  public delConsumer(groupName: string, consumerName: string, key?: string): number {
+    const group = this.requireGroup(groupName, key);
+    const consumer = group.consumers.get(consumerName);
+    if (!consumer) {
+      return 0;
+    }
+    const pendingCount = consumer.pending.size;
+    for (const id of consumer.pending.keys()) {
+      group.pel.delete(id);
+    }
+    consumer.pending.clear();
+    group.consumers.delete(consumerName);
+    return pendingCount;
   }
 
   /**
