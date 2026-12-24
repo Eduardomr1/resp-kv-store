@@ -551,7 +551,7 @@ export class RDBEncoder {
    * - Database Selection: SELECTDB 0
    * - Key entries:
    *   - Optional OPCODE_EXPIRETIME_MS + 8-byte uint64 LE timestamp
-   *   - Value type opcode (0x00..0x04, 0x07 Module2, 0x0F Stream)
+   *   - Value type opcode (0x00..0x04, 0x07 Module2, 0x0F Stream w/ Consumer Groups & PEL)
    *   - Length-prefixed key name
    *   - Value payload (string, list, set, zset, hash, stream, probabilistic modules)
    * - OPCODE_EOF (0xFF)

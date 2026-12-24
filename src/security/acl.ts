@@ -455,8 +455,20 @@ const RAW_COMMAND_CATEGORIES: Record<string, readonly AclCategoryName[]> = {
   xadd: ['write', 'fast', 'stream'],
   xdel: ['write', 'fast', 'stream'],
   xtrim: ['write', 'slow', 'stream'],
+  xgroup: ['write', 'slow', 'stream'],
+  'xgroup|create': ['write', 'slow', 'stream'],
+  'xgroup|destroy': ['write', 'slow', 'stream'],
+  'xgroup|setid': ['write', 'slow', 'stream'],
+  'xgroup|createconsumer': ['write', 'slow', 'stream'],
+  'xgroup|delconsumer': ['write', 'slow', 'stream'],
+  xreadgroup: ['write', 'slow', 'stream', 'blocking'],
+  xack: ['write', 'fast', 'stream'],
+  xpending: ['read', 'slow', 'stream'],
+  xclaim: ['write', 'fast', 'stream'],
   xinfo: ['read', 'slow', 'stream'],
   'xinfo|stream': ['read', 'slow', 'stream'],
+  'xinfo|groups': ['read', 'slow', 'stream'],
+  'xinfo|consumers': ['read', 'slow', 'stream'],
   xrange: ['read', 'slow', 'stream'],
   xrevrange: ['read', 'slow', 'stream'],
   xlen: ['read', 'fast', 'stream'],
@@ -1311,7 +1323,7 @@ const SINGLE_KEY_READ_COMMANDS = new Set([
   'JSON.GET', 'JSON.TYPE', 'JSON.STRLEN', 'JSON.ARRLEN', 'JSON.ARRINDEX', 'JSON.OBJKEYS', 'JSON.OBJLEN',
   'VSIM', 'VCARD', 'VDIM', 'VEMB', 'VGETATTR', 'VINFO',
   'TTL', 'PTTL', 'EXPIRETIME', 'PEXPIRETIME', 'DUMP',
-  'XRANGE', 'XREVRANGE', 'XLEN',
+  'XRANGE', 'XREVRANGE', 'XLEN', 'XPENDING',
 ]);
 
 const SINGLE_KEY_WRITE_COMMANDS = new Set([
@@ -1330,7 +1342,7 @@ const SINGLE_KEY_WRITE_COMMANDS = new Set([
   'JSON.SET', 'JSON.DEL', 'JSON.FORGET', 'JSON.CLEAR',
   'VADD', 'VREM', 'VSETATTR',
   'EXPIRE', 'PEXPIRE', 'EXPIREAT', 'PEXPIREAT', 'PERSIST', 'RESTORE',
-  'XADD', 'XDEL', 'XTRIM', 'SETBIT', 'PFADD',
+  'XADD', 'XDEL', 'XTRIM', 'XACK', 'SETBIT', 'PFADD',
 ]);
 
 const SINGLE_KEY_READWRITE_COMMANDS = new Set([
@@ -1341,6 +1353,7 @@ const SINGLE_KEY_READWRITE_COMMANDS = new Set([
   'ZINCRBY', 'ZPOPMIN', 'ZPOPMAX',
   'JSON.NUMINCRBY', 'JSON.NUMMULTBY', 'JSON.TOGGLE', 'JSON.STRAPPEND',
   'JSON.ARRAPPEND', 'JSON.ARRINSERT', 'JSON.ARRPOP', 'JSON.ARRTRIM',
+  'XCLAIM',
 ]);
 
 const MULTI_KEY_READ_COMMANDS = new Set([
@@ -1365,10 +1378,22 @@ export function extractCommandResources(
     if (
       (cmd === 'MEMORY' && subcommand === 'USAGE') ||
       (cmd === 'OBJECT' && subcommand === 'ENCODING') ||
-      (cmd === 'XINFO' && subcommand === 'STREAM')
+      (cmd === 'XINFO' &&
+        (subcommand === 'STREAM' || subcommand === 'GROUPS' || subcommand === 'CONSUMERS'))
     ) {
       if (args.length >= 3) {
         keys.push({ key: readRespToken(args[2]), mode: 'read' });
+      }
+    } else if (
+      cmd === 'XGROUP' &&
+      (subcommand === 'CREATE' ||
+        subcommand === 'DESTROY' ||
+        subcommand === 'SETID' ||
+        subcommand === 'CREATECONSUMER' ||
+        subcommand === 'DELCONSUMER')
+    ) {
+      if (args.length >= 3) {
+        keys.push({ key: readRespToken(args[2]), mode: 'write' });
       }
     }
     return { subcommand, keys, channels };
@@ -1540,17 +1565,25 @@ export function extractCommandResources(
       break;
     }
 
-    case 'XREAD': {
-      for (let i = 1; i < args.length; i++) {
+    case 'XREAD':
+    case 'XREADGROUP': {
+      const mode: AclKeyAccessMode = cmd === 'XREADGROUP' ? 'readwrite' : 'read';
+      let i = 1;
+      if (cmd === 'XREADGROUP' && i + 2 < args.length && readRespToken(args[i]).toUpperCase() === 'GROUP') {
+        i += 3;
+      }
+      for (; i < args.length; i++) {
         const token = readRespToken(args[i]).toUpperCase();
         if (token === 'COUNT' || token === 'BLOCK') {
           i++;
+        } else if (token === 'NOACK') {
+          continue;
         } else if (token === 'STREAMS') {
           const remaining = args.length - (i + 1);
           if (remaining >= 2 && remaining % 2 === 0) {
             const half = remaining / 2;
             for (let k = 0; k < half; k++) {
-              keys.push({ key: readRespToken(args[i + 1 + k]), mode: 'read' });
+              keys.push({ key: readRespToken(args[i + 1 + k]), mode });
             }
           }
           break;

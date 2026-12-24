@@ -1,14 +1,20 @@
 import { Buffer } from 'node:buffer';
+import {
+  RDB_STREAM_BINARY_V1,
+  RDB_STREAM_BINARY_V2,
+  RDB_STREAM_BINARY_V3,
+} from './rdb_types.ts';
 
 /**
  * Redis Stream Data Structure Implementation
  * Supports monotonic millisecond-sequence ID generation, field-value entries,
- * range slicing (XRANGE, XREVRANGE), XREAD streaming semantics, and
- * deterministic binary snapshot serialization.
+ * consumer groups & PEL, range slicing (XRANGE, XREVRANGE), XREAD/XREADGROUP
+ * streaming semantics, and deterministic binary snapshot serialization.
  */
 
-const STREAM_BINARY_VERSION_V1 = 1;
-const STREAM_BINARY_VERSION = 2;
+const STREAM_BINARY_VERSION_V1 = RDB_STREAM_BINARY_V1;
+const STREAM_BINARY_VERSION_V2 = RDB_STREAM_BINARY_V2;
+const STREAM_BINARY_VERSION = RDB_STREAM_BINARY_V3;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 const STRICT_NONNEG_INT_REGEX = /^\d+$/;
 
@@ -1159,11 +1165,11 @@ export class RedisStream {
   }
 
   /**
-   * Serializes the complete stream state (exact lastId, entriesAdded, and all binary entries)
-   * into a deterministic versioned binary Buffer for RDB snapshots / DUMP.
+   * Serializes the complete stream state (exact lastId, entriesAdded, binary entries,
+   * and consumer groups with consumers and PEL) into a deterministic versioned binary Buffer.
    *
-   * Layout (v2):
-   * - version: uint8 (2)
+   * Layout (v3):
+   * - version: uint8 (3)
    * - lastId.ms: uint64 LE
    * - lastId.seq: uint64 LE
    * - entriesAdded: uint64 LE
@@ -1175,6 +1181,24 @@ export class RedisStream {
    *   - fields[fieldCount]:
    *     - keyLen: uint32 LE + utf8 bytes
    *     - valLen: uint32 LE + raw bytes
+   * - groupCount: uint32 LE
+   * - groups[groupCount]:
+   *   - nameLen: uint32 LE + utf8 bytes
+   *   - lastDeliveredId.ms: uint64 LE
+   *   - lastDeliveredId.seq: uint64 LE
+   *   - entriesReadFlag: uint8 (0 = null, 1 = uint64 LE follows)
+   *   - consumerCount: uint32 LE
+   *   - consumers[consumerCount]:
+   *     - nameLen: uint32 LE + utf8 bytes
+   *     - seenTime: uint64 LE
+   *     - activeTimeFlag: uint8 (0 = null, 1 = uint64 LE follows)
+   *   - pelCount: uint32 LE
+   *   - pel[pelCount]:
+   *     - ms: uint64 LE
+   *     - seq: uint64 LE
+   *     - consumerNameLen: uint32 LE + utf8 bytes
+   *     - deliveryTime: uint64 LE
+   *     - deliveryCount: uint64 LE
    */
   public toBinary(): Buffer {
     const chunks: Buffer[] = [];
@@ -1203,11 +1227,79 @@ export class RedisStream {
       }
     }
 
+    const groupCountBuf = Buffer.allocUnsafe(4);
+    groupCountBuf.writeUInt32LE(this.groups.size, 0);
+    chunks.push(groupCountBuf);
+
+    for (const group of this.groups.values()) {
+      const gNameBuf = Buffer.from(group.name, 'utf8');
+      const gHead = Buffer.allocUnsafe(4 + gNameBuf.length + 17 + (group.entriesRead !== null ? 8 : 0) + 4);
+      let gPos = 0;
+      gHead.writeUInt32LE(gNameBuf.length, gPos);
+      gPos += 4;
+      gNameBuf.copy(gHead, gPos);
+      gPos += gNameBuf.length;
+      gHead.writeBigUInt64LE(BigInt(group.lastDeliveredId.ms), gPos);
+      gPos += 8;
+      gHead.writeBigUInt64LE(BigInt(group.lastDeliveredId.seq), gPos);
+      gPos += 8;
+      if (group.entriesRead !== null) {
+        gHead[gPos++] = 1;
+        gHead.writeBigUInt64LE(BigInt(group.entriesRead), gPos);
+        gPos += 8;
+      } else {
+        gHead[gPos++] = 0;
+      }
+      gHead.writeUInt32LE(group.consumers.size, gPos);
+      chunks.push(gHead);
+
+      for (const consumer of group.consumers.values()) {
+        const cNameBuf = Buffer.from(consumer.name, 'utf8');
+        const cBuf = Buffer.allocUnsafe(4 + cNameBuf.length + 9 + (consumer.activeTime !== null ? 8 : 0));
+        let cPos = 0;
+        cBuf.writeUInt32LE(cNameBuf.length, cPos);
+        cPos += 4;
+        cNameBuf.copy(cBuf, cPos);
+        cPos += cNameBuf.length;
+        cBuf.writeBigUInt64LE(BigInt(consumer.seenTime), cPos);
+        cPos += 8;
+        if (consumer.activeTime !== null) {
+          cBuf[cPos++] = 1;
+          cBuf.writeBigUInt64LE(BigInt(consumer.activeTime), cPos);
+        } else {
+          cBuf[cPos++] = 0;
+        }
+        chunks.push(cBuf);
+      }
+
+      const pelCountBuf = Buffer.allocUnsafe(4);
+      pelCountBuf.writeUInt32LE(group.pel.size, 0);
+      chunks.push(pelCountBuf);
+
+      for (const pe of group.pel.values()) {
+        const pOwnerBuf = Buffer.from(pe.consumer, 'utf8');
+        const pBuf = Buffer.allocUnsafe(20 + pOwnerBuf.length + 16);
+        let pPos = 0;
+        pBuf.writeBigUInt64LE(BigInt(pe.ms), pPos);
+        pPos += 8;
+        pBuf.writeBigUInt64LE(BigInt(pe.seq), pPos);
+        pPos += 8;
+        pBuf.writeUInt32LE(pOwnerBuf.length, pPos);
+        pPos += 4;
+        pOwnerBuf.copy(pBuf, pPos);
+        pPos += pOwnerBuf.length;
+        pBuf.writeBigUInt64LE(BigInt(pe.deliveryTime), pPos);
+        pPos += 8;
+        pBuf.writeBigUInt64LE(BigInt(pe.deliveryCount), pPos);
+        chunks.push(pBuf);
+      }
+    }
+
     return Buffer.concat(chunks);
   }
 
   /**
-   * Reconstructs a RedisStream from its deterministic binary snapshot (supports v1 and v2).
+   * Reconstructs a RedisStream from its deterministic binary snapshot (supports v1, v2, and v3).
    * Enforces strict framing bounds, monotonicity invariants, and no trailing garbage.
    */
   public static fromBinary(buf: Buffer): RedisStream {
@@ -1216,7 +1308,11 @@ export class RedisStream {
     }
 
     const version = buf[0];
-    if (version !== STREAM_BINARY_VERSION_V1 && version !== STREAM_BINARY_VERSION) {
+    if (
+      version !== STREAM_BINARY_VERSION_V1 &&
+      version !== STREAM_BINARY_VERSION_V2 &&
+      version !== STREAM_BINARY_VERSION
+    ) {
       throw new StreamError(`Unsupported stream binary version: ${version}`);
     }
 
@@ -1231,7 +1327,7 @@ export class RedisStream {
     let entriesAdded: number;
     let offset: number;
 
-    if (version === STREAM_BINARY_VERSION) {
+    if (version >= STREAM_BINARY_VERSION_V2) {
       if (buf.length < 29) {
         throw new StreamError('Invalid stream binary payload: buffer too short');
       }
@@ -1321,6 +1417,141 @@ export class RedisStream {
         seq: curId.seq,
         fields,
       });
+    }
+
+    if (version >= STREAM_BINARY_VERSION) {
+      if (offset + 4 > buf.length) {
+        throw new StreamError('Invalid stream binary payload: unexpected EOF reading consumer group count');
+      }
+      const groupCount = buf.readUInt32LE(offset);
+      offset += 4;
+      if (BigInt(buf.length - offset) < BigInt(groupCount) * 29n) {
+        throw new StreamError('Invalid stream binary payload: truncated consumer group table');
+      }
+
+      const readSafeU64 = (label: string): number => {
+        if (offset + 8 > buf.length) {
+          throw new StreamError(`Invalid stream binary payload: unexpected EOF reading ${label}`);
+        }
+        const v = buf.readBigUInt64LE(offset);
+        offset += 8;
+        if (v > MAX_SAFE_BIGINT) {
+          throw new StreamError(`Invalid stream binary payload: ${label} out of safe integer range`);
+        }
+        return Number(v);
+      };
+
+      const readLengthPrefixedUtf8 = (label: string): string => {
+        if (offset + 4 > buf.length) {
+          throw new StreamError(`Invalid stream binary payload: unexpected EOF reading ${label} length`);
+        }
+        const len = buf.readUInt32LE(offset);
+        offset += 4;
+        if (offset + len > buf.length) {
+          throw new StreamError(`Invalid stream binary payload: unexpected EOF reading ${label}`);
+        }
+        const str = buf.toString('utf8', offset, offset + len);
+        offset += len;
+        return str;
+      };
+
+      for (let g = 0; g < groupCount; g++) {
+        const groupName = readLengthPrefixedUtf8('group name');
+        if (stream.groups.has(groupName)) {
+          throw new StreamError(`Invalid stream binary payload: duplicate consumer group '${groupName}'`);
+        }
+        const lastDeliveredMs = readSafeU64('group lastDeliveredId.ms');
+        const lastDeliveredSeq = readSafeU64('group lastDeliveredId.seq');
+        if (offset + 1 > buf.length) {
+          throw new StreamError('Invalid stream binary payload: unexpected EOF reading entriesRead flag');
+        }
+        const entriesReadFlag = buf[offset++];
+        if (entriesReadFlag !== 0 && entriesReadFlag !== 1) {
+          throw new StreamError('Invalid stream binary payload: invalid entriesRead flag');
+        }
+        const entriesRead = entriesReadFlag === 1 ? readSafeU64('group entriesRead') : null;
+
+        if (offset + 4 > buf.length) {
+          throw new StreamError('Invalid stream binary payload: unexpected EOF reading consumer count');
+        }
+        const consumerCount = buf.readUInt32LE(offset);
+        offset += 4;
+        if (BigInt(buf.length - offset) < BigInt(consumerCount) * 13n) {
+          throw new StreamError('Invalid stream binary payload: truncated consumer table');
+        }
+
+        const consumers = new Map<string, StreamConsumer>();
+        for (let c = 0; c < consumerCount; c++) {
+          const consumerName = readLengthPrefixedUtf8('consumer name');
+          if (consumers.has(consumerName)) {
+            throw new StreamError(`Invalid stream binary payload: duplicate consumer '${consumerName}'`);
+          }
+          const seenTime = readSafeU64('consumer seenTime');
+          if (offset + 1 > buf.length) {
+            throw new StreamError('Invalid stream binary payload: unexpected EOF reading activeTime flag');
+          }
+          const activeFlag = buf[offset++];
+          if (activeFlag !== 0 && activeFlag !== 1) {
+            throw new StreamError('Invalid stream binary payload: invalid activeTime flag');
+          }
+          const activeTime = activeFlag === 1 ? readSafeU64('consumer activeTime') : null;
+          consumers.set(consumerName, {
+            name: consumerName,
+            seenTime,
+            activeTime,
+            pending: new Map(),
+          });
+        }
+
+        if (offset + 4 > buf.length) {
+          throw new StreamError('Invalid stream binary payload: unexpected EOF reading PEL count');
+        }
+        const pelCount = buf.readUInt32LE(offset);
+        offset += 4;
+        if (BigInt(buf.length - offset) < BigInt(pelCount) * 36n) {
+          throw new StreamError('Invalid stream binary payload: truncated PEL table');
+        }
+
+        const pel = new Map<string, StreamPendingEntry>();
+        for (let p = 0; p < pelCount; p++) {
+          const peMs = readSafeU64('PEL entry ms');
+          const peSeq = readSafeU64('PEL entry seq');
+          if (peMs === 0 && peSeq === 0) {
+            throw new StreamError('Invalid stream binary payload: PEL entry ID must be greater than 0-0');
+          }
+          const peConsumer = readLengthPrefixedUtf8('PEL consumer');
+          const deliveryTime = readSafeU64('PEL deliveryTime');
+          const deliveryCount = readSafeU64('PEL deliveryCount');
+          const owner = consumers.get(peConsumer);
+          if (!owner) {
+            throw new StreamError(
+              `Invalid stream binary payload: PEL entry references unknown consumer '${peConsumer}'`
+            );
+          }
+          const idStr = RedisStream.formatId({ ms: peMs, seq: peSeq });
+          if (pel.has(idStr)) {
+            throw new StreamError(`Invalid stream binary payload: duplicate PEL entry '${idStr}'`);
+          }
+          const pe: StreamPendingEntry = {
+            id: idStr,
+            ms: peMs,
+            seq: peSeq,
+            consumer: peConsumer,
+            deliveryTime,
+            deliveryCount,
+          };
+          pel.set(idStr, pe);
+          owner.pending.set(idStr, pe);
+        }
+
+        stream.groups.set(groupName, {
+          name: groupName,
+          lastDeliveredId: { ms: lastDeliveredMs, seq: lastDeliveredSeq },
+          entriesRead,
+          pel,
+          consumers,
+        });
+      }
     }
 
     if (offset !== buf.length) {

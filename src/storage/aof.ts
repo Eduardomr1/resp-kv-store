@@ -89,7 +89,8 @@ export class AOFManager {
    * Replays commands from AOF file into the storage engine upon boot,
    * including polymorphic core types, key management (RENAME, RENAMENX, COPY, UNLINK),
    * extended list/string/hash mutations (LINSERT, LPUSHX, RPUSHX, LREM, SETNX, SETEX,
-   * PSETEX, SETRANGE, INCRBYFLOAT, HINCRBYFLOAT), modules, TimeSeries,
+   * PSETEX, SETRANGE, INCRBYFLOAT, HINCRBYFLOAT), Streams and Consumer Groups
+   * (XADD, XDEL, XTRIM, XGROUP, XREADGROUP, XACK, XCLAIM), modules, TimeSeries,
    * ReJSON-RL (JSON.*), and Vector Similarity Sets (VADD, VREM, VSETATTR).
    */
   public recover(engine: StorageEngine): void {

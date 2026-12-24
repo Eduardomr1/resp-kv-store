@@ -29,6 +29,11 @@ export const TYPE_HASH = 0x04;
 export const TYPE_MODULE_2 = 0x07;
 export const TYPE_STREAM = 0x0f;
 
+// Stream binary payload versions (carried inside TYPE_STREAM)
+export const RDB_STREAM_BINARY_V1 = 1;
+export const RDB_STREAM_BINARY_V2 = 2;
+export const RDB_STREAM_BINARY_V3 = 3; // Includes consumer groups, consumers & PEL snapshots
+
 // RDB Module Type Identifiers (carried inside TYPE_MODULE_2)
 export const RDB_MODULE_BLOOM = 'MBbloom--';
 export const RDB_MODULE_CMS = 'CMSketch-';

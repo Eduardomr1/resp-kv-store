@@ -3238,6 +3238,12 @@ export class StorageEngine {
         lfuCounter: LFU_INIT_VAL,
         lfuDecayTime: now,
       });
+      const loggedId = idSpec === '$' ? stream.getLastIdString() : idSpec;
+      const aofArgs: string[] = ['XGROUP', 'CREATE', key, groupName, loggedId, 'MKSTREAM'];
+      if (entriesRead !== undefined && entriesRead !== null) {
+        aofArgs.push('ENTRIESREAD', String(entriesRead));
+      }
+      this.logAOF(aofArgs);
       this.emitKeyspace('module', 'xgroup-create', key);
       return;
     }
@@ -3251,6 +3257,13 @@ export class StorageEngine {
     this.adjustStreamMemory(prevBytes, stream);
     existing!.updatedAt = Date.now();
     this.recordAccess(existing!);
+    const loggedId = idSpec === '$' ? stream.getLastIdString() : idSpec;
+    const aofArgs: string[] = ['XGROUP', 'CREATE', key, groupName, loggedId];
+    if (mkstream) aofArgs.push('MKSTREAM');
+    if (entriesRead !== undefined && entriesRead !== null) {
+      aofArgs.push('ENTRIESREAD', String(entriesRead));
+    }
+    this.logAOF(aofArgs);
     this.emitKeyspace('module', 'xgroup-create', key);
   }
 
@@ -3265,6 +3278,7 @@ export class StorageEngine {
       this.adjustStreamMemory(prevBytes, stream);
       entry.updatedAt = Date.now();
       this.recordAccess(entry);
+      this.logAOF(['XGROUP', 'DESTROY', key, groupName]);
       this.emitKeyspace('module', 'xgroup-destroy', key);
     }
     return destroyed;
@@ -3283,6 +3297,12 @@ export class StorageEngine {
     stream.setGroupId(groupName, idSpec, entriesRead, key);
     entry.updatedAt = Date.now();
     this.recordAccess(entry);
+    const loggedId = idSpec === '$' ? stream.getLastIdString() : idSpec;
+    const aofArgs: string[] = ['XGROUP', 'SETID', key, groupName, loggedId];
+    if (entriesRead !== undefined && entriesRead !== null) {
+      aofArgs.push('ENTRIESREAD', String(entriesRead));
+    }
+    this.logAOF(aofArgs);
     this.emitKeyspace('module', 'xgroup-setid', key);
   }
 
@@ -3297,6 +3317,7 @@ export class StorageEngine {
       this.adjustStreamMemory(prevBytes, stream);
       entry.updatedAt = Date.now();
       this.recordAccess(entry);
+      this.logAOF(['XGROUP', 'CREATECONSUMER', key, groupName, consumerName]);
       this.emitKeyspace('module', 'xgroup-createconsumer', key);
     }
     return created;
@@ -3314,6 +3335,7 @@ export class StorageEngine {
       this.adjustStreamMemory(prevBytes, stream);
       entry.updatedAt = Date.now();
       this.recordAccess(entry);
+      this.logAOF(['XGROUP', 'DELCONSUMER', key, groupName, consumerName]);
       this.emitKeyspace('module', 'xgroup-delconsumer', key);
     }
     return removedPending;
@@ -3361,6 +3383,8 @@ export class StorageEngine {
     const results: Array<{ key: string; entries: StreamGroupReadEntry[] }> = [];
 
     for (const { key, id, entry, stream } of resolved) {
+      const group = stream.getGroup(groupName)!;
+      const consumerExisted = group.consumers.has(consumerName);
       const prevBytes = stream.estimateGroupBytes();
       const entries = stream.readGroup(groupName, consumerName, id, { ...options, now }, key);
       this.adjustStreamMemory(prevBytes, stream);
@@ -3370,9 +3394,18 @@ export class StorageEngine {
       if (id === '>') {
         if (entries.length > 0) {
           results.push({ key, entries });
+          const aofCmd = ['XREADGROUP', 'GROUP', groupName, consumerName, 'COUNT', String(entries.length)];
+          if (options.noAck) aofCmd.push('NOACK');
+          aofCmd.push('STREAMS', key, '>');
+          this.logAOF(aofCmd);
           this.emitKeyspace('module', 'xreadgroup', key);
+        } else if (!consumerExisted) {
+          this.logAOF(['XGROUP', 'CREATECONSUMER', key, groupName, consumerName]);
         }
       } else {
+        if (!consumerExisted) {
+          this.logAOF(['XGROUP', 'CREATECONSUMER', key, groupName, consumerName]);
+        }
         results.push({ key, entries });
       }
     }
@@ -3398,6 +3431,7 @@ export class StorageEngine {
       this.adjustStreamMemory(prevBytes, stream);
       entry.updatedAt = Date.now();
       this.recordAccess(entry);
+      this.logAOF(['XACK', key, groupName, ...ids]);
       this.emitKeyspace('module', 'xack', key);
     }
     return acked;
@@ -3445,13 +3479,62 @@ export class StorageEngine {
   ): StreamClaimResult {
     const { entry, stream } = this.requireStreamWithGroup(key, groupName, 'XCLAIM');
     const prevBytes = stream.estimateGroupBytes();
+    const group = stream.getGroup(groupName);
+    const pelBefore = group
+      ? new Set(ids.map((raw) => {
+          try {
+            const idStr = RedisStream.formatId(RedisStream.parseEntryId(raw));
+            return group.pel.has(idStr) ? idStr : '';
+          } catch {
+            return '';
+          }
+        }).filter(Boolean))
+      : new Set<string>();
+
     const result = stream.claimGroup(groupName, consumerName, minIdleTime, ids, options, key);
     this.adjustStreamMemory(prevBytes, stream);
-    const count = result.justId ? result.ids.length : result.entries.length;
-    if (count > 0) {
+
+    const claimedIds = result.justId ? result.ids : result.entries.map((e) => e.id);
+    const claimedSet = new Set(claimedIds);
+    const deadRemoved: string[] = [];
+    if (group) {
+      for (const id of pelBefore) {
+        if (!claimedSet.has(id) && !group.pel.has(id)) {
+          deadRemoved.push(id);
+        }
+      }
+    }
+
+    if (claimedIds.length > 0 || deadRemoved.length > 0) {
       entry.updatedAt = Date.now();
       this.recordAccess(entry);
-      this.emitKeyspace('module', 'xclaim', key);
+      if (group) {
+        for (const id of claimedIds) {
+          const pe = group.pel.get(id);
+          if (pe) {
+            this.logAOF([
+              'XCLAIM',
+              key,
+              groupName,
+              consumerName,
+              '0',
+              id,
+              'TIME',
+              String(pe.deliveryTime),
+              'RETRYCOUNT',
+              String(pe.deliveryCount),
+              'FORCE',
+              'JUSTID',
+            ]);
+          }
+        }
+      }
+      if (deadRemoved.length > 0) {
+        this.logAOF(['XACK', key, groupName, ...deadRemoved]);
+      }
+      if (claimedIds.length > 0) {
+        this.emitKeyspace('module', 'xclaim', key);
+      }
     }
     return result;
   }
@@ -4172,6 +4255,17 @@ export class StorageEngine {
         const threshold = strategy === 'MAXLEN' ? parseInt(rawThreshold, 10) : rawThreshold;
         this.xtrim(key, strategy, threshold, exact);
       }
+    } else if (cmd === 'XGROUP' && args.length >= 4) {
+      this.replayRecoveredXGroup(args);
+    } else if (cmd === 'XACK' && args.length >= 4) {
+      const key = args[1].toString('utf8');
+      const groupName = args[2].toString('utf8');
+      const ids = args.slice(3).map((b) => b.toString('utf8'));
+      this.xack(key, groupName, ...ids);
+    } else if (cmd === 'XREADGROUP' && args.length >= 7) {
+      this.replayRecoveredXReadGroup(args);
+    } else if (cmd === 'XCLAIM' && args.length >= 6) {
+      this.replayRecoveredXClaim(args);
     } else if (cmd === 'TOPK.RESERVE' && args.length >= 3) {
       const key = args[1].toString('utf8');
       const k = Number(args[2].toString('utf8'));
@@ -4343,6 +4437,125 @@ export class StorageEngine {
     }
   }
 
+  private replayRecoveredXGroup(args: Buffer[]): void {
+    const sub = args[1].toString('utf8').toUpperCase();
+    const key = args[2].toString('utf8');
+    const group = args[3].toString('utf8');
+
+    if (sub === 'CREATE' && args.length >= 5) {
+      const idSpec = args[4].toString('utf8');
+      let mkstream = false;
+      let entriesRead: number | undefined;
+      for (let i = 5; i < args.length; i++) {
+        const opt = args[i].toString('utf8').toUpperCase();
+        if (opt === 'MKSTREAM') {
+          mkstream = true;
+        } else if (opt === 'ENTRIESREAD' && i + 1 < args.length) {
+          entriesRead = Number(args[++i].toString('utf8'));
+        }
+      }
+      this.xgroupCreate(key, group, idSpec, mkstream, entriesRead);
+    } else if (sub === 'DESTROY' && args.length === 4) {
+      if (this.getEntry(key) !== undefined) {
+        this.xgroupDestroy(key, group);
+      }
+    } else if (sub === 'SETID' && args.length >= 5) {
+      const idSpec = args[4].toString('utf8');
+      let entriesRead: number | undefined;
+      if (
+        args.length >= 7 &&
+        args[5].toString('utf8').toUpperCase() === 'ENTRIESREAD'
+      ) {
+        entriesRead = Number(args[6].toString('utf8'));
+      }
+      this.xgroupSetId(key, group, idSpec, entriesRead);
+    } else if (sub === 'CREATECONSUMER' && args.length === 5) {
+      this.xgroupCreateConsumer(key, group, args[4].toString('utf8'));
+    } else if (sub === 'DELCONSUMER' && args.length === 5) {
+      this.xgroupDelConsumer(key, group, args[4].toString('utf8'));
+    }
+  }
+
+  private replayRecoveredXReadGroup(args: Buffer[]): void {
+    if (args[1].toString('utf8').toUpperCase() !== 'GROUP') return;
+    const group = args[2].toString('utf8');
+    const consumer = args[3].toString('utf8');
+    let count: number | undefined;
+    let noAck = false;
+    let streamsIdx = -1;
+
+    for (let i = 4; i < args.length; i++) {
+      const tok = args[i].toString('utf8').toUpperCase();
+      if ((tok === 'COUNT' || tok === 'BLOCK') && i + 1 < args.length) {
+        const val = parseInt(args[++i].toString('utf8'), 10);
+        if (tok === 'COUNT' && Number.isInteger(val) && val >= 0) {
+          count = val;
+        }
+      } else if (tok === 'NOACK') {
+        noAck = true;
+      } else if (tok === 'STREAMS') {
+        streamsIdx = i;
+        break;
+      }
+    }
+
+    if (streamsIdx === -1) return;
+    const rest = args.slice(streamsIdx + 1);
+    if (rest.length < 2 || rest.length % 2 !== 0) return;
+    const half = rest.length / 2;
+    const specs: Array<{ key: string; id: string }> = [];
+    for (let i = 0; i < half; i++) {
+      specs.push({
+        key: rest[i].toString('utf8'),
+        id: rest[half + i].toString('utf8'),
+      });
+    }
+    this.xreadGroup(group, consumer, specs, { count, noAck });
+  }
+
+  private replayRecoveredXClaim(args: Buffer[]): void {
+    const key = args[1].toString('utf8');
+    const group = args[2].toString('utf8');
+    const consumer = args[3].toString('utf8');
+    const minIdle = parseInt(args[4].toString('utf8'), 10);
+    if (!Number.isInteger(minIdle) || minIdle < 0) return;
+
+    const ids: string[] = [args[5].toString('utf8')];
+    const opts: StreamClaimOptions = {};
+    let inOptions = false;
+    for (let i = 6; i < args.length; i++) {
+      const tok = args[i].toString('utf8');
+      const upper = tok.toUpperCase();
+      if (
+        !inOptions &&
+        upper !== 'IDLE' &&
+        upper !== 'TIME' &&
+        upper !== 'RETRYCOUNT' &&
+        upper !== 'FORCE' &&
+        upper !== 'JUSTID' &&
+        upper !== 'LASTID'
+      ) {
+        ids.push(tok);
+        continue;
+      }
+      inOptions = true;
+      if (upper === 'IDLE' && i + 1 < args.length) {
+        opts.idle = parseInt(args[++i].toString('utf8'), 10);
+      } else if (upper === 'TIME' && i + 1 < args.length) {
+        opts.time = parseInt(args[++i].toString('utf8'), 10);
+      } else if (upper === 'RETRYCOUNT' && i + 1 < args.length) {
+        opts.retryCount = parseInt(args[++i].toString('utf8'), 10);
+      } else if (upper === 'FORCE') {
+        opts.force = true;
+      } else if (upper === 'JUSTID') {
+        opts.justId = true;
+      } else if (upper === 'LASTID' && i + 1 < args.length) {
+        i++;
+      }
+    }
+    this.xclaim(key, group, consumer, minIdle, ids, opts);
+  }
+
   public dumpAllToAOFCommands(): (string | Buffer)[][] {
     const commands: (string | Buffer)[][] = [];
 
@@ -4395,6 +4608,39 @@ export class StorageEngine {
               flatFields.push(k, v);
             }
             commands.push(['XADD', key, sEntry.id, ...flatFields]);
+          }
+          for (const group of stream.getGroups().values()) {
+            const createCmd: string[] = [
+              'XGROUP',
+              'CREATE',
+              key,
+              group.name,
+              RedisStream.formatId(group.lastDeliveredId),
+              'MKSTREAM',
+            ];
+            if (group.entriesRead !== null) {
+              createCmd.push('ENTRIESREAD', String(group.entriesRead));
+            }
+            commands.push(createCmd);
+            for (const consumer of group.consumers.values()) {
+              commands.push(['XGROUP', 'CREATECONSUMER', key, group.name, consumer.name]);
+            }
+            for (const pe of group.pel.values()) {
+              commands.push([
+                'XCLAIM',
+                key,
+                group.name,
+                pe.consumer,
+                '0',
+                pe.id,
+                'TIME',
+                String(pe.deliveryTime),
+                'RETRYCOUNT',
+                String(pe.deliveryCount),
+                'FORCE',
+                'JUSTID',
+              ]);
+            }
           }
           break;
         }
